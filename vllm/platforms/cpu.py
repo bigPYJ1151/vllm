@@ -543,6 +543,11 @@ class CpuPlatform(Platform):
                     ld_preload_str = tcmalloc_so
                 os.environ["LD_PRELOAD"] = ld_preload_str
 
+        # Keep freed pages mapped in the worker processes: by default tcmalloc
+        # returns them to the OS during decode steps, and the next prefill
+        # page-faults its buffers again.
+        os.environ.setdefault("TCMALLOC_RELEASE_RATE", "0")
+
         os.environ["LOCAL_WORLD_SIZE"] = str(
             vllm_config.parallel_config.tensor_parallel_size
         )
