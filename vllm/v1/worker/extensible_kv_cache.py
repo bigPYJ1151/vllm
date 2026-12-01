@@ -60,9 +60,15 @@ logger = init_logger(__name__)
 # first prefill of an 8B model needed over 25% beyond its allocated peak before
 # the allocator could serve it, and adversarial workloads reached up to 45%.
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
-# it, so ROCm keeps a larger floor.
-KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
-KV_CACHE_MARGIN_FRACTION = 0.75
+# it, so ROCm keeps a larger floor. The CPU worker sizes its KV cache with the
+# same margin: serving grew RSS beyond the warmup peak by up to 0.9 GiB and 63%
+# of the warmup working set (Qwen3-30B-A3B-FP8, 8192 batched tokens, GNR).
+if current_platform.is_cpu():
+    KV_CACHE_MARGIN_FLOOR_BYTES = 2 << 30
+    KV_CACHE_MARGIN_FRACTION = 0.8
+else:
+    KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
+    KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
