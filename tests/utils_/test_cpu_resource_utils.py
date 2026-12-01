@@ -144,6 +144,35 @@ def test_cgroup_usage_is_read_without_cache(monkeypatch):
     assert cru.get_cgroup_memory_usage() == 768 << 20
 
 
+def test_node_memory_counts_cgroup_page_cache_as_available(monkeypatch):
+    """Page cache charged to a container is reclaimable, as it is on the node,
+    so it must not shrink the memory the CPU worker sizes its KV cache from."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cru.os.path, "exists", lambda path: True)
+    kib = 1 << 10
+    _stub_files(
+        monkeypatch,
+        {
+            "/sys/devices/system/node/node0/meminfo": "".join(
+                f"Node 0 {key}: {64 * GiB_bytes // kib} kB\n"
+                for key in ("MemTotal", "MemFree")
+            )
+            + "Node 0 Active(file): 0 kB\nNode 0 Inactive(file): 0 kB\n"
+            + "Node 0 SReclaimable: 0 kB\n",
+            _V2_LIMIT_PATH: f"{16 * GiB_bytes}\n",
+            _V2_USAGE_PATH: f"{14 * GiB_bytes}\n",
+            "/sys/fs/cgroup/memory.stat": (
+                f"anon {2 * GiB_bytes}\nactive_file {4 * GiB_bytes}\n"
+                f"inactive_file {7 * GiB_bytes}\nslab_reclaimable {GiB_bytes}\n"
+            ),
+        },
+    )
+
+    info = cru.get_memory_node_info(0)
+    assert info.total_memory == 16 * GiB_bytes
+    assert info.available_memory == 14 * GiB_bytes
+
+
 def test_check_cgroup_memory_available_warns_on_low_headroom(monkeypatch):
     monkeypatch.setattr(cru, "get_cgroup_memory_limit", lambda: 1 << 30)
     monkeypatch.setattr(cru, "get_cgroup_memory_usage", lambda: 512 << 20)

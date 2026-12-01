@@ -115,6 +115,31 @@ def get_cgroup_memory_usage() -> int | None:
     return None
 
 
+def get_cgroup_reclaimable_memory() -> int:
+    """Return the page cache and reclaimable slab charged to the cgroup, in
+    bytes. The cgroup usage counts them, but the kernel reclaims them before
+    the limit is hit, as the per-node available memory already assumes."""
+    if sys.platform != "linux":
+        return 0
+    keys: tuple[str, ...]
+    if _read_int_file("/sys/fs/cgroup/memory.max") is not None:
+        stat_path = "/sys/fs/cgroup/memory.stat"
+        keys = ("active_file", "inactive_file", "slab_reclaimable")
+    else:
+        stat_path = "/sys/fs/cgroup/memory/memory.stat"
+        keys = ("total_active_file", "total_inactive_file")
+    reclaimable = 0
+    try:
+        with open(stat_path) as f:
+            for line in f:
+                key, _, value = line.partition(" ")
+                if key in keys:
+                    reclaimable += int(value)
+    except (OSError, ValueError):
+        return 0
+    return reclaimable
+
+
 def get_available_memory() -> int:
     """Return available host memory, honoring cgroup limits."""
     available = psutil.virtual_memory().available
@@ -234,16 +259,16 @@ def get_memory_node_info(node_id: int = 0) -> MemoryNodeInfo:
     )
 
     # Honor cgroup memory limit (containers / k8s pods). NUMA meminfo
-    # reflects host-wide numbers; without this, gpu_memory_utilization
-    # would be applied to host RAM instead of the pod's limit. cgroup
-    # does not expose per-NUMA-node limits, so we just clamp the totals
-    # against the pod-wide limit here.
+    # reflects host-wide numbers; without this, KV cache sizing would use
+    # host RAM instead of the pod's limit. cgroup does not expose
+    # per-NUMA-node limits, so we just clamp the totals against the
+    # pod-wide limit here.
     cgroup_limit = get_cgroup_memory_limit()
     cgroup_usage = get_cgroup_memory_usage()
     if cgroup_limit is not None and cgroup_limit < total_memory:
         total_memory = cgroup_limit
-        cgroup_available = cgroup_limit - (cgroup_usage or 0)
-        available_memory = max(0, min(available_memory, cgroup_available))
+        cgroup_used = max(0, (cgroup_usage or 0) - get_cgroup_reclaimable_memory())
+        available_memory = max(0, min(available_memory, cgroup_limit - cgroup_used))
 
     return MemoryNodeInfo(
         total_memory=total_memory,
