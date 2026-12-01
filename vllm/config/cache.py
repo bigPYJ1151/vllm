@@ -224,8 +224,11 @@ class CacheConfig:
     vLLM instance. It does not matter if you have another vLLM instance running
     on the same GPU. For example, if you have two vLLM instances running on the
     same GPU, you can set the GPU memory utilization to 0.5 for each instance.
-    On non-GPU installs, this value controls the corresponding device memory
-    utilization.
+    On other non-GPU installs, this value controls the corresponding device
+    memory utilization. On the CPU backend it is deprecated: it reserves this
+    fraction of each worker's NUMA node, and when unset the KV cache is sized
+    from the node memory available after warmup; use `kv_cache_memory_bytes`
+    for a fixed size.
 
     If unspecified, 1.0 with the extensible KV cache (sized from measured
     memory) and 0.92 otherwise; see `resolved_gpu_memory_utilization`.

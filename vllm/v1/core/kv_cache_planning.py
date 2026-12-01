@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
@@ -88,6 +89,13 @@ def _more_kv_cache_memory_hint(
             "The extensible KV cache already takes all device memory left after "
             f"{used_by}; decrease `max_model_len` or `max_num_seqs`, or the "
             f"model needs a device with more memory.{graphs_hint}"
+        )
+    if current_platform.is_cpu() and cache_config.gpu_memory_utilization is None:
+        return (
+            "The KV cache gets the NUMA node's memory left after the model and "
+            "its activations; reduce CPU memory used by other processes, "
+            "decrease `max_model_len` or `max_num_seqs`, or set "
+            "`--kv-cache-memory-bytes`."
         )
     return (
         "Try increasing `gpu_memory_utilization` when initializing the engine "
@@ -1263,11 +1271,13 @@ def _auto_fit_max_model_len(
             left,
         )
         return
-    hint = (
-        "Increase `gpu_memory_utilization` or set --max-model-len explicitly."
-        if vllm_config.cache_config.resolved_gpu_memory_utilization < 1.0
-        else "Use more GPUs or set --max-model-len explicitly."
-    )
+    cache_config = vllm_config.cache_config
+    if current_platform.is_cpu() and cache_config.gpu_memory_utilization is None:
+        hint = "Set --kv-cache-memory-bytes or --max-model-len explicitly."
+    elif cache_config.resolved_gpu_memory_utilization < 1.0:
+        hint = "Increase `gpu_memory_utilization` or set --max-model-len explicitly."
+    else:
+        hint = "Use more GPUs or set --max-model-len explicitly."
     logger.warning(
         "--max-model-len auto reduced max_model_len from %d to %d (%s). "
         "Requests longer than %d tokens will be rejected. %s",

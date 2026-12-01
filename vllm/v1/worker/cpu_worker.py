@@ -16,13 +16,20 @@ from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.cpu_resource_utils import (
+    MemoryNodeInfo,
     get_allowed_cpu_list,
     get_memory_node_info,
+    get_rss_and_peak,
     get_worker_memory_nodes,
+    reset_peak_rss,
 )
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.cpu.model_runner import CPUModelRunner
+from vllm.v1.worker.extensible_kv_cache import (
+    KV_CACHE_MARGIN_FLOOR_BYTES,
+    KV_CACHE_MARGIN_FRACTION,
+)
 from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
 from vllm.v1.worker.worker_base import CompilationTimes
 
@@ -71,11 +78,14 @@ class CPUWorker(Worker):
 
         torch.ops._C.init_cpu_memory_env([memory_node])
 
-        memory_status = get_memory_node_info(memory_node)
-        memory_fraction = vllm_config.cache_config.resolved_gpu_memory_utilization
-        self.requested_cpu_memory = math.ceil(
-            memory_status.total_memory * memory_fraction
-        )
+        # Deprecated: without it, the KV cache is sized from measured memory.
+        memory_fraction = vllm_config.cache_config.gpu_memory_utilization
+        self.requested_cpu_memory = None
+        if memory_fraction is not None:
+            memory_status = get_memory_node_info(memory_node)
+            self.requested_cpu_memory = math.ceil(
+                memory_status.total_memory * memory_fraction
+            )
 
         super().__init__(
             vllm_config,
@@ -183,7 +193,10 @@ class CPUWorker(Worker):
         )
 
     def determine_available_memory(self) -> int:
+        rss_before_warmup = None
         if self._should_warm_up_model():
+            if reset_peak_rss() and (usage := get_rss_and_peak()) is not None:
+                rss_before_warmup = usage[0]
             self.model_runner.warming_up_model()
 
         allowed_cpu_list = get_allowed_cpu_list()
@@ -211,6 +224,10 @@ class CPUWorker(Worker):
                 f"Explicitly set ({format_gib(kv_cache_size)}/"
                 f"{format_gib(memory_status.total_memory)}) GiB for KV cache "
                 f"on node {cpu_core.numa_node}."
+            )
+        elif self.requested_cpu_memory is None:
+            kv_cache_size, msg = self._measure_kv_cache_size(
+                cpu_core.numa_node, memory_status, rss_before_warmup
             )
         else:
             consumed_memory = psutil.Process(os.getpid()).memory_info().rss
@@ -255,6 +272,49 @@ class CPUWorker(Worker):
         logger.info(msg)
 
         return kv_cache_size
+
+    @staticmethod
+    def _measure_kv_cache_size(
+        numa_node: int,
+        memory_status: MemoryNodeInfo,
+        rss_before_warmup: int | None,
+    ) -> tuple[int, str]:
+        """Size the KV cache from the node memory available after warmup.
+
+        Keeps free a margin scaled by the warmup's working set, plus whatever
+        warmup handed back to the OS, which the next prefill faults in again.
+        Without a measured warmup, only the margin floor is kept.
+        """
+        working_set = released = 0
+        if rss_before_warmup is not None and (usage := get_rss_and_peak()):
+            rss, peak = usage
+            working_set = max(peak - rss_before_warmup, 0)
+            released = max(peak - rss, 0)
+        margin = max(
+            KV_CACHE_MARGIN_FLOOR_BYTES, int(working_set * KV_CACHE_MARGIN_FRACTION)
+        )
+        available_memory = memory_status.available_memory
+        kv_cache_size = available_memory - margin - released
+        if kv_cache_size <= 0:
+            raise ValueError(
+                f"Available memory on node {numa_node} "
+                f"({format_gib(available_memory)}/"
+                f"{format_gib(memory_status.total_memory)} GiB) after loading "
+                f"the model leaves none for the KV cache once "
+                f"{format_gib(margin + released)} GiB is kept free for "
+                "activations. Reduce CPU memory used by other processes, "
+                "lower `--max-num-batched-tokens`, or set the KV cache size "
+                "explicitly with `--kv-cache-memory-bytes`."
+            )
+        msg = (
+            f"Auto set ({format_gib(kv_cache_size)}/"
+            f"{format_gib(memory_status.total_memory)}) GiB for KV cache on "
+            f"node {numa_node}: {format_gib(available_memory)} GiB available "
+            f"after warmup, keeping {format_gib(margin)} GiB margin "
+            f"(warmup working set {format_gib(working_set)} GiB) and "
+            f"{format_gib(released)} GiB released by warmup free."
+        )
+        return kv_cache_size, msg
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: the model has been compiled in determine_available_memory(),

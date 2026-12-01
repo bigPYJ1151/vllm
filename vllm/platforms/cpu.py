@@ -360,6 +360,14 @@ class CpuPlatform(Platform):
             kv_cache_space = int(os.environ[env_key])
             cache_config.kv_cache_memory_bytes = kv_cache_space * GiB_bytes
 
+        if cache_config.gpu_memory_utilization is not None:
+            logger.warning_once(
+                "--gpu-memory-utilization is deprecated on the CPU backend and "
+                "will be removed in v0.36.0. Without it, the KV cache is sized "
+                "from the NUMA node's memory available after warmup; use "
+                "--kv-cache-memory-bytes for a fixed size."
+            )
+
         scheduler_config = vllm_config.scheduler_config
         # async scheduling is not required on CPU
         scheduler_config.async_scheduling = False

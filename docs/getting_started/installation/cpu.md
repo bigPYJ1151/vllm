@@ -291,6 +291,12 @@ See [AMD Zen optimizations](#amd-zen-optimizations) for detection rules, support
 
 - When deploying vLLM CPU backend on a multi-socket machine with NUMA and enable tensor parallel or pipeline parallel, each NUMA node is treated as a TP/PP rank. So be aware to set CPU cores of a single rank on the same NUMA node to avoid cross NUMA node memory access.
 
+### How is the KV cache size decided?
+
+By default, each worker sizes its KV cache from the memory available on its NUMA node after the model is loaded and warmed up. It keeps a margin free for activations, scaled by the memory the warmup forward pass used. To use a fixed size instead, set `--kv-cache-memory-bytes` (or the legacy `VLLM_CPU_KVCACHE_SPACE`), which also leaves the rest of the node's memory to other processes.
+
+`--gpu-memory-utilization` is deprecated on the CPU backend and will be removed in v0.36.0. Until then, setting it restores the previous behavior: each worker reserves that fraction of its NUMA node's total memory, and the KV cache gets the reservation minus the worker's own usage.
+
 ### How to decide `VLLM_CPU_KVCACHE_SPACE`?
 
 This value is 0 by default, which means vLLM doesn't override the KV cache size through this variable. When set, the value is in GiB (e.g, `VLLM_CPU_KVCACHE_SPACE`=40 means 40 GiB). Larger space can support more concurrent requests, longer context length. However, users should take care of memory capacity of each NUMA node. The memory usage of each TP rank is the sum of `weight shard size` and `VLLM_CPU_KVCACHE_SPACE`, if it exceeds the capacity of a single NUMA node, the TP worker will be killed with `exitcode 9` due to out-of-memory. This is a legacy setting; use `--kv-cache-memory-bytes` instead.

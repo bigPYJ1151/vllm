@@ -124,7 +124,7 @@ def test_cpu_mla_backend_smoke(tmp_path) -> None:
         max_model_len=128,
         max_num_seqs=2,
         block_size=16,
-        gpu_memory_utilization=0.25,
+        kv_cache_memory_bytes=1 << 30,
         hf_overrides=hf_overrides,
         kv_transfer_config={
             "kv_connector": "ExampleConnector",

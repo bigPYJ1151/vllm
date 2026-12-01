@@ -3,15 +3,18 @@
 """The CPU worker's automatic KV cache sizing must report the right cause.
 
 A worker whose own footprint exceeds its reservation and a node that is short
-of free memory need opposite remedies, so they get separate errors.
+of free memory need opposite remedies, so they get separate errors. Without a
+reservation (`--gpu-memory-utilization` unset), the KV cache takes the node
+memory left after warmup, less a margin for activations.
 """
 
+import os
 from types import SimpleNamespace
 
 import pytest
 
 from vllm.platforms import current_platform
-from vllm.utils.cpu_resource_utils import MemoryNodeInfo
+from vllm.utils.cpu_resource_utils import MemoryNodeInfo, get_rss_and_peak
 
 # Importing the CPU worker patches torch and the GPU buffer utilities for the
 # whole process (vllm/v1/worker/cpu/shm.py), so the import is deferred into
@@ -23,14 +26,30 @@ pytestmark = pytest.mark.skipif(
 GiB = 1 << 30
 
 
-def _worker(monkeypatch, *, reserved, rss, total=8 * GiB, available=4 * GiB):
+def _worker(
+    monkeypatch,
+    *,
+    reserved=None,
+    rss=0,
+    total=8 * GiB,
+    available=4 * GiB,
+    rss_samples=None,
+):
+    """rss_samples: (rss, peak) before and after warmup; None means warmup is
+    skipped, and an empty list means the peak cannot be measured."""
     import vllm.v1.worker.cpu_worker as cpu_worker_mod
     from vllm.v1.worker.cpu_worker import CPUWorker
 
     worker = CPUWorker.__new__(CPUWorker)
     worker.requested_cpu_memory = reserved
     worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
-    monkeypatch.setattr(CPUWorker, "_should_warm_up_model", lambda self: False)
+    worker.model_runner = SimpleNamespace(warming_up_model=lambda: None)
+    monkeypatch.setattr(
+        CPUWorker, "_should_warm_up_model", lambda self: rss_samples is not None
+    )
+    samples = iter(rss_samples or [])
+    monkeypatch.setattr(cpu_worker_mod, "reset_peak_rss", lambda: bool(rss_samples))
+    monkeypatch.setattr(cpu_worker_mod, "get_rss_and_peak", lambda: next(samples))
     monkeypatch.setattr(
         cpu_worker_mod,
         "get_allowed_cpu_list",
@@ -44,6 +63,15 @@ def _worker(monkeypatch, *, reserved, rss, total=8 * GiB, available=4 * GiB):
     process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=rss))
     monkeypatch.setattr(cpu_worker_mod.psutil, "Process", lambda pid: process)
     return worker
+
+
+def _margin(working_set):
+    from vllm.v1.worker.extensible_kv_cache import (
+        KV_CACHE_MARGIN_FLOOR_BYTES,
+        KV_CACHE_MARGIN_FRACTION,
+    )
+
+    return max(KV_CACHE_MARGIN_FLOOR_BYTES, int(working_set * KV_CACHE_MARGIN_FRACTION))
 
 
 def test_footprint_above_reservation_asks_for_a_larger_reservation(monkeypatch):
@@ -68,3 +96,70 @@ def test_short_node_memory_still_asks_to_free_memory(monkeypatch):
 def test_budget_that_fits_sizes_the_kv_cache(monkeypatch):
     worker = _worker(monkeypatch, reserved=3 * GiB, rss=1 * GiB)
     assert worker.determine_available_memory() == 2 * GiB
+
+
+def test_resident_warmup_buffers_still_scale_the_margin(monkeypatch):
+    # With TCMALLOC_RELEASE_RATE=0 warmup's 4 GiB stays resident: nothing was
+    # released, but the margin still follows the working set.
+    worker = _worker(
+        monkeypatch,
+        available=32 * GiB,
+        rss_samples=[(2 * GiB, 2 * GiB), (6 * GiB, 6 * GiB)],
+    )
+    assert worker.determine_available_memory() == 32 * GiB - _margin(4 * GiB)
+
+
+def test_pages_released_by_warmup_are_kept_free(monkeypatch):
+    worker = _worker(
+        monkeypatch,
+        available=32 * GiB,
+        rss_samples=[(2 * GiB, 2 * GiB), (3 * GiB, 6 * GiB)],
+    )
+    expected = 32 * GiB - _margin(4 * GiB) - 3 * GiB
+    assert worker.determine_available_memory() == expected
+
+
+@pytest.mark.parametrize("rss_samples", [None, []], ids=["no-warmup", "no-peak"])
+def test_unmeasured_warmup_keeps_only_the_margin_floor(monkeypatch, rss_samples):
+    worker = _worker(monkeypatch, available=32 * GiB, rss_samples=rss_samples)
+    assert worker.determine_available_memory() == 32 * GiB - _margin(0)
+
+
+def test_node_without_room_asks_for_an_explicit_size(monkeypatch):
+    worker = _worker(monkeypatch, available=_margin(0), rss_samples=None)
+    with pytest.raises(ValueError) as exc:
+        worker.determine_available_memory()
+    msg = str(exc.value)
+    assert "--kv-cache-memory-bytes" in msg
+    assert "gpu-memory-utilization" not in msg
+
+
+def test_get_rss_and_peak_parses_proc_status(tmp_path):
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n")
+    assert get_rss_and_peak(str(status)) == (1024 * 1024, 2048 * 1024)
+    status.write_text("Name:\tpython\n")
+    assert get_rss_and_peak(str(status)) is None
+
+
+@pytest.mark.parametrize("utilization", [0.5, None])
+def test_gpu_memory_utilization_is_deprecated_on_cpu(caplog_vllm, utilization):
+    from vllm.config import CacheConfig, VllmConfig
+    from vllm.logger import _print_warning_once
+
+    _print_warning_once.cache_clear()
+    VllmConfig(cache_config=CacheConfig(gpu_memory_utilization=utilization))
+    deprecated = "--gpu-memory-utilization is deprecated" in caplog_vllm.text
+    assert deprecated == (utilization is not None)
+
+
+def test_tcmalloc_release_rate_defaults_to_zero(monkeypatch):
+    from vllm.config import VllmConfig
+
+    monkeypatch.delenv("TCMALLOC_RELEASE_RATE", raising=False)
+    VllmConfig()
+    assert os.environ["TCMALLOC_RELEASE_RATE"] == "0"
+
+    monkeypatch.setenv("TCMALLOC_RELEASE_RATE", "1")
+    VllmConfig()
+    assert os.environ["TCMALLOC_RELEASE_RATE"] == "1"

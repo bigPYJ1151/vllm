@@ -251,6 +251,33 @@ def get_memory_node_info(node_id: int = 0) -> MemoryNodeInfo:
     )
 
 
+def reset_peak_rss() -> bool:
+    """Reset this process's peak RSS (VmHWM). Returns False where the kernel
+    or platform does not support it."""
+    try:
+        with open("/proc/self/clear_refs", "w") as f:
+            f.write("5")
+    except OSError:
+        return False
+    return True
+
+
+def get_rss_and_peak(status_path: str = "/proc/self/status") -> tuple[int, int] | None:
+    """Return this process's (VmRSS, VmHWM) in bytes, or None if unavailable."""
+    values = {}
+    try:
+        with open(status_path) as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key in ("VmRSS", "VmHWM"):
+                    values[key] = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    if len(values) != 2:
+        return None
+    return values["VmRSS"], values["VmHWM"]
+
+
 def get_allowed_cpu_list() -> list[LogicalCPUInfo]:
     cpu_list = _get_cpu_list()
     if sys.platform == "linux":
