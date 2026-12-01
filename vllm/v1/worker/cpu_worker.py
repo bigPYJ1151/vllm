@@ -16,7 +16,6 @@ from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.cpu_resource_utils import (
-    MemoryNodeInfo,
     get_allowed_cpu_list,
     get_memory_node_info,
     get_rss_and_peak,
@@ -34,6 +33,12 @@ from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environmen
 from vllm.v1.worker.worker_base import CompilationTimes
 
 logger = init_logger(__name__)
+
+
+def _fit_kv_cache(available_memory: int, margin: int, released: int) -> int:
+    """KV cache bytes that fit in available_memory with margin and released
+    kept free; its page tables take another 8 bytes per 4 KiB page."""
+    return (available_memory - margin - released) * 512 // 513
 
 
 class CPUWorker(Worker):
@@ -200,55 +205,64 @@ class CPUWorker(Worker):
             self.model_runner.warming_up_model()
 
         allowed_cpu_list = get_allowed_cpu_list()
-        cpu_core = allowed_cpu_list[0]
+        numa_node = allowed_cpu_list[0].numa_node
 
-        memory_status = get_memory_node_info(cpu_core.numa_node)
+        # All of this instance's workers on the host share a cgroup limit, so
+        # this worker may only use its part of it.
+        local_workers = int(os.environ.get("VLLM_CPU_LOCAL_WORKERS", 0)) or (
+            self.parallel_config.local_world_size
+            * max(self.parallel_config.data_parallel_size_local, 1)
+        )
+        memory_status = get_memory_node_info(numa_node, cgroup_share=local_workers)
         available_memory = memory_status.available_memory
+        total_memory = memory_status.total_memory
         explicit_kv_cache_size = self.cache_config.kv_cache_memory_bytes
 
-        kv_cache_size = None
-        msg = None
         if explicit_kv_cache_size is not None:
             if explicit_kv_cache_size > available_memory:
                 raise ValueError(
-                    f"Available memory on node {cpu_core.numa_node} "
+                    f"Available memory on node {numa_node} "
                     f"({format_gib(available_memory)}/"
-                    f"{format_gib(memory_status.total_memory)} GiB) on kv cache"
+                    f"{format_gib(total_memory)} GiB) on kv cache"
                     f" allocation is less than requested memory for kv "
                     f"({format_gib(explicit_kv_cache_size)} GiB). "
                     "Decrease --kv-cache-memory-bytes, VLLM_CPU_KVCACHE_SPACE, "
                     "or reduce CPU memory used by other processes."
                 )
-            kv_cache_size = explicit_kv_cache_size
+            logger.info(
+                "Explicitly set (%s/%s) GiB for KV cache on node %d.",
+                format_gib(explicit_kv_cache_size),
+                format_gib(total_memory),
+                numa_node,
+            )
+            return explicit_kv_cache_size
+
+        margin, released, working_set = self._activation_headroom(rss_before_warmup)
+        consumed_memory = psutil.Process(os.getpid()).memory_info().rss
+        if self.requested_cpu_memory is None:
+            kv_cache_size = _fit_kv_cache(available_memory, margin, released)
             msg = (
-                f"Explicitly set ({format_gib(kv_cache_size)}/"
-                f"{format_gib(memory_status.total_memory)}) GiB for KV cache "
-                f"on node {cpu_core.numa_node}."
-            )
-        elif self.requested_cpu_memory is None:
-            # All of this instance's workers on the host share a cgroup limit.
-            local_workers = int(os.environ.get("VLLM_CPU_LOCAL_WORKERS", 0)) or (
-                self.parallel_config.local_world_size
-                * max(self.parallel_config.data_parallel_size_local, 1)
-            )
-            kv_cache_size, msg = self._measure_kv_cache_size(
-                cpu_core.numa_node,
-                get_memory_node_info(cpu_core.numa_node, cgroup_share=local_workers),
-                rss_before_warmup,
+                f"Auto set ({format_gib(kv_cache_size)}/"
+                f"{format_gib(total_memory)}) GiB for KV cache on node "
+                f"{numa_node}: {format_gib(available_memory)} GiB "
+                f"available after warmup, keeping {format_gib(margin)} GiB margin "
+                f"(warmup working set {format_gib(working_set)} GiB) and "
+                f"{format_gib(released)} GiB released by warmup free. "
+                f"{format_gib(consumed_memory)} GiB memory was consumed by non-kv "
+                "usages."
             )
         else:
-            consumed_memory = psutil.Process(os.getpid()).memory_info().rss
-            requested_memory_for_kv = int(self.requested_cpu_memory - consumed_memory)
-            if requested_memory_for_kv <= 0:
+            kv_cache_size = int(self.requested_cpu_memory - consumed_memory)
+            if kv_cache_size <= 0:
                 # The worker's own footprint already fills its reservation, so
                 # freeing memory elsewhere cannot help: only a larger
                 # reservation or an explicit KV cache size can.
-                in_use = math.ceil(consumed_memory / memory_status.total_memory * 100)
+                in_use = math.ceil(consumed_memory / total_memory * 100)
                 raise ValueError(
                     f"The worker already uses {format_gib(consumed_memory)} GiB "
                     "(model weights and runtime), more than the "
                     f"{format_gib(self.requested_cpu_memory)} GiB of CPU memory "
-                    f"reserved for it on node {cpu_core.numa_node}, leaving none "
+                    f"reserved for it on node {numa_node}, leaving none "
                     "for the KV cache. On the CPU backend, the "
                     "`--gpu-memory-utilization` flag controls the fraction of CPU "
                     "memory reserved (despite its name). To resolve: increase "
@@ -256,24 +270,42 @@ class CPUWorker(Worker):
                     "or set the KV cache size explicitly with "
                     "`--kv-cache-memory-bytes` or VLLM_CPU_KVCACHE_SPACE."
                 )
-            if requested_memory_for_kv > available_memory:
-                raise ValueError(
-                    f"Available memory on node {cpu_core.numa_node} "
-                    f"({format_gib(available_memory)}/"
-                    f"{format_gib(memory_status.total_memory)} GiB) on kv cache"
-                    f" allocation is less than requested memory for kv "
-                    f"({format_gib(requested_memory_for_kv)}/"
-                    f"{format_gib(self.requested_cpu_memory)} GiB). "
-                    "Reduce CPU memory used by other processes."
-                )
-            kv_cache_size = requested_memory_for_kv
             msg = (
                 f"Auto set ({format_gib(kv_cache_size)}/"
-                f"{format_gib(memory_status.total_memory)}) GiB for KV cache "
-                f"on node {cpu_core.numa_node}, with "
+                f"{format_gib(total_memory)}) GiB for KV cache "
+                f"on node {numa_node}, with "
                 f"{format_gib(self.requested_cpu_memory)} GiB requested memory"
                 f" for the worker. {format_gib(consumed_memory)} GiB"
                 f" memory was consumed by non-kv usages."
+            )
+
+        # Whatever the sizing expected, the KV cache must fit in what the node
+        # (or this worker's part of a cgroup limit) can actually hold now, with
+        # room left for activations.
+        fitting_size = _fit_kv_cache(available_memory, margin, released)
+        if 0 < fitting_size < kv_cache_size:
+            logger.warning(
+                "Reducing the KV cache on node %d from %s GiB to %s GiB: only "
+                "%s GiB is available there, of which %s GiB is kept free for "
+                "activations. Reduce CPU memory used by other processes for a "
+                "larger KV cache.",
+                numa_node,
+                format_gib(kv_cache_size),
+                format_gib(fitting_size),
+                format_gib(available_memory),
+                format_gib(margin + released),
+            )
+        kv_cache_size = min(kv_cache_size, fitting_size)
+        if kv_cache_size <= 0:
+            raise ValueError(
+                f"Available memory on node {numa_node} "
+                f"({format_gib(available_memory)}/{format_gib(total_memory)} GiB, "
+                "or this worker's share of a cgroup limit) after loading the "
+                "model leaves none for the KV cache once "
+                f"{format_gib(margin + released)} GiB is kept free for "
+                "activations. Reduce CPU memory used by other processes, "
+                "lower `--max-num-batched-tokens`, or set the KV cache size "
+                "explicitly with `--kv-cache-memory-bytes`."
             )
 
         logger.info(msg)
@@ -281,17 +313,11 @@ class CPUWorker(Worker):
         return kv_cache_size
 
     @staticmethod
-    def _measure_kv_cache_size(
-        numa_node: int,
-        memory_status: MemoryNodeInfo,
-        rss_before_warmup: int | None,
-    ) -> tuple[int, str]:
-        """Size the KV cache from the node memory available after warmup.
-
-        Keeps free a margin scaled by the warmup's working set, plus whatever
-        warmup handed back to the OS, which the next prefill faults in again.
-        Without a measured warmup, only the margin floor is kept.
-        """
+    def _activation_headroom(rss_before_warmup: int | None) -> tuple[int, int, int]:
+        """Return the (margin, released, working set) to keep free beside the
+        KV cache, in bytes: a margin scaled by the warmup's working set, and
+        what warmup handed back to the OS, which the next prefill faults in
+        again. Without a measured warmup, only the margin floor is kept."""
         working_set = released = 0
         if rss_before_warmup is not None and (usage := get_rss_and_peak()):
             rss, peak = usage
@@ -300,32 +326,7 @@ class CPUWorker(Worker):
         margin = max(
             KV_CACHE_MARGIN_FLOOR_BYTES, int(working_set * KV_CACHE_MARGIN_FRACTION)
         )
-        available_memory = memory_status.available_memory
-        # The KV cache's page tables take another 8 bytes per 4 KiB page.
-        kv_cache_size = (available_memory - margin - released) * 512 // 513
-        if kv_cache_size <= 0:
-            raise ValueError(
-                f"Available memory on node {numa_node} "
-                f"({format_gib(available_memory)}/"
-                f"{format_gib(memory_status.total_memory)} GiB) after loading "
-                f"the model leaves none for the KV cache once "
-                f"{format_gib(margin + released)} GiB is kept free for "
-                "activations. Reduce CPU memory used by other processes, "
-                "lower `--max-num-batched-tokens`, or set the KV cache size "
-                "explicitly with `--kv-cache-memory-bytes`."
-            )
-        consumed_memory = psutil.Process(os.getpid()).memory_info().rss
-        msg = (
-            f"Auto set ({format_gib(kv_cache_size)}/"
-            f"{format_gib(memory_status.total_memory)}) GiB for KV cache on "
-            f"node {numa_node}: {format_gib(available_memory)} GiB available "
-            f"after warmup, keeping {format_gib(margin)} GiB margin "
-            f"(warmup working set {format_gib(working_set)} GiB) and "
-            f"{format_gib(released)} GiB released by warmup free. "
-            f"{format_gib(consumed_memory)} GiB memory was consumed by non-kv "
-            "usages."
-        )
-        return kv_cache_size, msg
+        return margin, released, working_set
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: the model has been compiled in determine_available_memory(),

@@ -35,6 +35,7 @@ def _worker(
     available=4 * GiB,
     rss_samples=None,
     local_world_size=1,
+    explicit=None,
 ):
     """rss_samples: (rss, peak) before and after warmup; None means warmup is
     skipped, and an empty list means the peak cannot be measured."""
@@ -43,7 +44,7 @@ def _worker(
 
     worker = CPUWorker.__new__(CPUWorker)
     worker.requested_cpu_memory = reserved
-    worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
+    worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=explicit)
     worker.parallel_config = SimpleNamespace(
         local_world_size=local_world_size, data_parallel_size_local=1
     )
@@ -105,7 +106,7 @@ def test_short_node_memory_still_asks_to_free_memory(monkeypatch):
 
 
 def test_budget_that_fits_sizes_the_kv_cache(monkeypatch):
-    worker = _worker(monkeypatch, reserved=3 * GiB, rss=1 * GiB)
+    worker = _worker(monkeypatch, reserved=3 * GiB, rss=1 * GiB, available=8 * GiB)
     assert worker.determine_available_memory() == 2 * GiB
 
 
@@ -191,3 +192,45 @@ def test_dp_engines_reconfigured_as_dp1_still_split_the_cgroup(monkeypatch):
     monkeypatch.setenv("VLLM_CPU_LOCAL_WORKERS", "2")
     worker = _worker(monkeypatch, available=32 * GiB, rss_samples=None)
     assert worker.determine_available_memory() == _kv(16 * GiB, 0)
+
+
+def test_reservation_beyond_node_memory_is_clamped_with_a_warning(
+    monkeypatch, caplog_vllm
+):
+    # A 5 GiB reservation-based size on a node with only 6 GiB available
+    # shrinks to what fits beside the activation margin.
+    worker = _worker(monkeypatch, reserved=6 * GiB, rss=1 * GiB, available=6 * GiB)
+    assert worker.determine_available_memory() == _kv(6 * GiB, 0)
+    assert "Reducing the KV cache on node 0" in caplog_vllm.text
+
+
+def test_reservation_is_clamped_to_the_workers_share_of_a_cgroup(monkeypatch):
+    # TP ranks under one cgroup limit must not each claim all of its headroom.
+    worker = _worker(
+        monkeypatch,
+        reserved=20 * GiB,
+        rss=1 * GiB,
+        available=16 * GiB,
+        local_world_size=2,
+    )
+    assert worker.determine_available_memory() == _kv(8 * GiB, 0)
+
+
+def test_explicit_size_beyond_node_memory_is_an_error(monkeypatch):
+    worker = _worker(monkeypatch, available=4 * GiB, explicit=6 * GiB)
+    with pytest.raises(ValueError, match="Decrease --kv-cache-memory-bytes"):
+        worker.determine_available_memory()
+
+
+def test_explicit_size_beyond_the_workers_cgroup_share_is_an_error(monkeypatch):
+    # 6 GiB fits the cgroup's 8 GiB headroom, but not twice for two TP ranks.
+    worker = _worker(
+        monkeypatch, available=8 * GiB, explicit=6 * GiB, local_world_size=2
+    )
+    with pytest.raises(ValueError, match="Decrease --kv-cache-memory-bytes"):
+        worker.determine_available_memory()
+
+
+def test_explicit_size_that_fits_is_used_as_is(monkeypatch):
+    worker = _worker(monkeypatch, available=4 * GiB, explicit=3 * GiB)
+    assert worker.determine_available_memory() == 3 * GiB
