@@ -34,6 +34,7 @@ def _worker(
     total=8 * GiB,
     available=4 * GiB,
     rss_samples=None,
+    local_world_size=1,
 ):
     """rss_samples: (rss, peak) before and after warmup; None means warmup is
     skipped, and an empty list means the peak cannot be measured."""
@@ -43,6 +44,9 @@ def _worker(
     worker = CPUWorker.__new__(CPUWorker)
     worker.requested_cpu_memory = reserved
     worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
+    worker.parallel_config = SimpleNamespace(
+        local_world_size=local_world_size, data_parallel_size_local=1
+    )
     worker.model_runner = SimpleNamespace(warming_up_model=lambda: None)
     monkeypatch.setattr(
         CPUWorker, "_should_warm_up_model", lambda self: rss_samples is not None
@@ -58,7 +62,9 @@ def _worker(
     monkeypatch.setattr(
         cpu_worker_mod,
         "get_memory_node_info",
-        lambda node: MemoryNodeInfo(total_memory=total, available_memory=available),
+        lambda node, cgroup_share=1: MemoryNodeInfo(
+            total_memory=total, available_memory=available // cgroup_share
+        ),
     )
     process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=rss))
     monkeypatch.setattr(cpu_worker_mod.psutil, "Process", lambda pid: process)
@@ -72,6 +78,11 @@ def _margin(working_set):
     )
 
     return max(KV_CACHE_MARGIN_FLOOR_BYTES, int(working_set * KV_CACHE_MARGIN_FRACTION))
+
+
+def _kv(available, working_set, released=0):
+    # Less the margin and released pages, then the KV cache's page tables.
+    return (available - _margin(working_set) - released) * 512 // 513
 
 
 def test_footprint_above_reservation_asks_for_a_larger_reservation(monkeypatch):
@@ -106,7 +117,7 @@ def test_resident_warmup_buffers_still_scale_the_margin(monkeypatch):
         available=32 * GiB,
         rss_samples=[(2 * GiB, 2 * GiB), (6 * GiB, 6 * GiB)],
     )
-    assert worker.determine_available_memory() == 32 * GiB - _margin(4 * GiB)
+    assert worker.determine_available_memory() == _kv(32 * GiB, 4 * GiB)
 
 
 def test_pages_released_by_warmup_are_kept_free(monkeypatch):
@@ -115,14 +126,14 @@ def test_pages_released_by_warmup_are_kept_free(monkeypatch):
         available=32 * GiB,
         rss_samples=[(2 * GiB, 2 * GiB), (3 * GiB, 6 * GiB)],
     )
-    expected = 32 * GiB - _margin(4 * GiB) - 3 * GiB
+    expected = _kv(32 * GiB, 4 * GiB, released=3 * GiB)
     assert worker.determine_available_memory() == expected
 
 
 @pytest.mark.parametrize("rss_samples", [None, []], ids=["no-warmup", "no-peak"])
 def test_unmeasured_warmup_keeps_only_the_margin_floor(monkeypatch, rss_samples):
     worker = _worker(monkeypatch, available=32 * GiB, rss_samples=rss_samples)
-    assert worker.determine_available_memory() == 32 * GiB - _margin(0)
+    assert worker.determine_available_memory() == _kv(32 * GiB, 0)
 
 
 def test_node_without_room_asks_for_an_explicit_size(monkeypatch):
@@ -163,3 +174,12 @@ def test_tcmalloc_release_rate_defaults_to_zero(monkeypatch):
     monkeypatch.setenv("TCMALLOC_RELEASE_RATE", "1")
     VllmConfig()
     assert os.environ["TCMALLOC_RELEASE_RATE"] == "1"
+
+
+def test_workers_sharing_a_cgroup_split_its_headroom(monkeypatch):
+    # Every TP rank allocates the smallest rank's KV cache, so each may only
+    # take its share of a cgroup limit they all live under.
+    worker = _worker(
+        monkeypatch, available=32 * GiB, rss_samples=None, local_world_size=2
+    )
+    assert worker.determine_available_memory() == _kv(16 * GiB, 0)

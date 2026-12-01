@@ -221,7 +221,55 @@ def parse_id_list(raw_str: str) -> list[int]:
     return sorted(list(set(result)))
 
 
-def get_memory_node_info(node_id: int = 0) -> MemoryNodeInfo:
+def _get_node_reserved_memory(node_id: int) -> tuple[int, int]:
+    """Return a NUMA node's (low watermark, reserved pages) in bytes, summed
+    over its zones as the kernel's totalreserve_pages: the high watermark
+    plus the largest lowmem protection, capped at the zone's managed pages.
+    (0, 0) if /proc/zoneinfo cannot be read."""
+    low = reserved = 0
+    zone: dict[str, int] = {}
+
+    def add_zone():
+        nonlocal low, reserved
+        if zone:
+            low += zone.get("low", 0)
+            reserved += zone.get("high", 0) + min(
+                zone.get("protection", 0), zone.get("managed", 0)
+            )
+
+    try:
+        with open("/proc/zoneinfo") as f:
+            in_node = False
+            for line in f:
+                if line.startswith("Node "):
+                    if in_node:
+                        add_zone()
+                    zone = {}
+                    in_node = int(line.split()[1].rstrip(",")) == node_id
+                    continue
+                if not in_node:
+                    continue
+                key, _, value = line.strip().partition(" ")
+                if key in ("low", "high", "managed"):
+                    zone[key] = int(value)
+                elif key == "protection:":
+                    zone["protection"] = max(
+                        int(v) for v in value.strip(" ()").split(",")
+                    )
+            if in_node:
+                add_zone()
+    except (OSError, ValueError):
+        return 0, 0
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    return low * page_size, reserved * page_size
+
+
+def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeInfo:
+    """Total and available memory of a NUMA node, clamped to the cgroup limit.
+
+    cgroup_share: number of workers that will split the cgroup's headroom;
+    the available memory is clamped to this worker's part of it.
+    """
     if sys.platform == "darwin":
         # MacOS has no memory node
         return MemoryNodeInfo(
@@ -251,24 +299,33 @@ def get_memory_node_info(node_id: int = 0) -> MemoryNodeInfo:
 
     total_memory = meminfo["MemTotal"]
     free_memory = meminfo["MemFree"]
-    active_file_memory = meminfo["Active(file)"]
-    inactive_file_memory = meminfo["Inactive(file)"]
-    reclaimable_memory = meminfo["SReclaimable"]
-    available_memory = (
-        free_memory + active_file_memory + inactive_file_memory + reclaimable_memory
+    page_cache = meminfo["Active(file)"] + meminfo["Inactive(file)"]
+    reclaimable_slab = meminfo["SReclaimable"]
+    # As the kernel's MemAvailable (si_mem_available), per node: the reserved
+    # pages are not available, and not all page cache and slab is reclaimable.
+    low_watermark, reserved = _get_node_reserved_memory(node_id)
+    available_memory = max(
+        0,
+        free_memory
+        - reserved
+        + page_cache
+        - min(page_cache // 2, low_watermark)
+        + reclaimable_slab
+        - min(reclaimable_slab // 2, low_watermark),
     )
 
     # Honor cgroup memory limit (containers / k8s pods). NUMA meminfo
     # reflects host-wide numbers; without this, KV cache sizing would use
     # host RAM instead of the pod's limit. cgroup does not expose
     # per-NUMA-node limits, so we just clamp the totals against the
-    # pod-wide limit here.
+    # pod-wide limit here; workers sharing the pod split its headroom.
     cgroup_limit = get_cgroup_memory_limit()
     cgroup_usage = get_cgroup_memory_usage()
     if cgroup_limit is not None and cgroup_limit < total_memory:
         total_memory = cgroup_limit
         cgroup_used = max(0, (cgroup_usage or 0) - get_cgroup_reclaimable_memory())
-        available_memory = max(0, min(available_memory, cgroup_limit - cgroup_used))
+        cgroup_available = max(0, cgroup_limit - cgroup_used) // cgroup_share
+        available_memory = min(available_memory, cgroup_available)
 
     return MemoryNodeInfo(
         total_memory=total_memory,

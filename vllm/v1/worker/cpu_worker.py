@@ -226,8 +226,14 @@ class CPUWorker(Worker):
                 f"on node {cpu_core.numa_node}."
             )
         elif self.requested_cpu_memory is None:
+            # All of this instance's workers on the host share a cgroup limit.
+            local_workers = self.parallel_config.local_world_size * max(
+                self.parallel_config.data_parallel_size_local, 1
+            )
             kv_cache_size, msg = self._measure_kv_cache_size(
-                cpu_core.numa_node, memory_status, rss_before_warmup
+                cpu_core.numa_node,
+                get_memory_node_info(cpu_core.numa_node, cgroup_share=local_workers),
+                rss_before_warmup,
             )
         else:
             consumed_memory = psutil.Process(os.getpid()).memory_info().rss
@@ -294,7 +300,8 @@ class CPUWorker(Worker):
             KV_CACHE_MARGIN_FLOOR_BYTES, int(working_set * KV_CACHE_MARGIN_FRACTION)
         )
         available_memory = memory_status.available_memory
-        kv_cache_size = available_memory - margin - released
+        # The KV cache's page tables take another 8 bytes per 4 KiB page.
+        kv_cache_size = (available_memory - margin - released) * 512 // 513
         if kv_cache_size <= 0:
             raise ValueError(
                 f"Available memory on node {numa_node} "
@@ -306,13 +313,16 @@ class CPUWorker(Worker):
                 "lower `--max-num-batched-tokens`, or set the KV cache size "
                 "explicitly with `--kv-cache-memory-bytes`."
             )
+        consumed_memory = psutil.Process(os.getpid()).memory_info().rss
         msg = (
             f"Auto set ({format_gib(kv_cache_size)}/"
             f"{format_gib(memory_status.total_memory)}) GiB for KV cache on "
             f"node {numa_node}: {format_gib(available_memory)} GiB available "
             f"after warmup, keeping {format_gib(margin)} GiB margin "
             f"(warmup working set {format_gib(working_set)} GiB) and "
-            f"{format_gib(released)} GiB released by warmup free."
+            f"{format_gib(released)} GiB released by warmup free. "
+            f"{format_gib(consumed_memory)} GiB memory was consumed by non-kv "
+            "usages."
         )
         return kv_cache_size, msg
 

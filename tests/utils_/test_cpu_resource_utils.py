@@ -159,6 +159,7 @@ def test_node_memory_counts_cgroup_page_cache_as_available(monkeypatch):
             )
             + "Node 0 Active(file): 0 kB\nNode 0 Inactive(file): 0 kB\n"
             + "Node 0 SReclaimable: 0 kB\n",
+            "/proc/zoneinfo": None,
             _V2_LIMIT_PATH: f"{16 * GiB_bytes}\n",
             _V2_USAGE_PATH: f"{14 * GiB_bytes}\n",
             "/sys/fs/cgroup/memory.stat": (
@@ -171,6 +172,70 @@ def test_node_memory_counts_cgroup_page_cache_as_available(monkeypatch):
     info = cru.get_memory_node_info(0)
     assert info.total_memory == 16 * GiB_bytes
     assert info.available_memory == 14 * GiB_bytes
+    # Two workers under the same limit each get half of its headroom.
+    assert cru.get_memory_node_info(0, cgroup_share=2).available_memory == 7 * GiB_bytes
+
+
+def test_node_memory_matches_kernel_mem_available(monkeypatch):
+    """A node's available memory follows the kernel's MemAvailable: reserved
+    pages are excluded, and page cache and reclaimable slab are discounted by
+    up to the low watermark. Sizing a KV cache to the raw free + reclaimable
+    sum got the worker OOM-killed on a nearly empty node."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cru.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(cru, "get_cgroup_memory_limit", lambda: None)
+    monkeypatch.setattr(cru.os, "sysconf", lambda name: 4096)
+    gib_pages = GiB_bytes // 4096
+    meminfo = {
+        "MemTotal": 64,
+        "MemFree": 40,
+        "Active(file)": 1,
+        "Inactive(file)": 3,
+        "SReclaimable": 2,
+    }
+    # Node 0 has two zones: low watermarks 0.25 + 0.25 GiB; reserved pages
+    # 0.5 + min(protection 2, managed 1) + 0.5 GiB. Node 1 must be ignored.
+    zone = (
+        "Node {node}, zone {name}\n  pages free 1\n        min      1\n"
+        "        low      {low}\n        high     {high}\n"
+        "        managed  {managed}\n        protection: (0, {prot}, {prot})\n"
+        "  pagesets\n    cpu: 0\n              high:  999999\n"
+    )
+    _stub_files(
+        monkeypatch,
+        {
+            "/sys/devices/system/node/node0/meminfo": "".join(
+                f"Node 0 {k}: {v * GiB_bytes // 1024} kB\n" for k, v in meminfo.items()
+            ),
+            "/proc/zoneinfo": zone.format(
+                node=0,
+                name="DMA32",
+                low=gib_pages // 4,
+                high=gib_pages // 2,
+                managed=gib_pages,
+                prot=2 * gib_pages,
+            )
+            + zone.format(
+                node=0,
+                name="Normal",
+                low=gib_pages // 4,
+                high=gib_pages // 2,
+                managed=60 * gib_pages,
+                prot=0,
+            )
+            + zone.format(
+                node=1,
+                name="Normal",
+                low=gib_pages,
+                high=gib_pages,
+                managed=60 * gib_pages,
+                prot=0,
+            ),
+        },
+    )
+
+    # free 40 - reserved 2 + cache (4 - 0.5) + slab (2 - 0.5)
+    assert cru.get_memory_node_info(0).available_memory == 43 * GiB_bytes
 
 
 def test_check_cgroup_memory_available_warns_on_low_headroom(monkeypatch):
