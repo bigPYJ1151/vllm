@@ -267,9 +267,10 @@ def _get_node_reserved_memory(node_id: int) -> tuple[int, int]:
 def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeInfo:
     """Total and available memory of a NUMA node, clamped to the cgroup limit.
 
-    cgroup_share: number of workers sharing the cgroup limit. Each takes an
-    equal part of it less its own usage, so the split does not depend on
-    whether the others have loaded their models yet.
+    cgroup_share: number of workers sharing the cgroup limit. They average
+    its headroom, which already counts the other processes in the cgroup,
+    and none takes more than an equal part of the limit less its own usage,
+    in case the others have not loaded their models yet.
     """
     if sys.platform == "darwin":
         # MacOS has no memory node
@@ -325,7 +326,7 @@ def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeI
     if cgroup_limit is not None and cgroup_limit < total_memory:
         total_memory = cgroup_limit
         cgroup_used = max(0, (cgroup_usage or 0) - get_cgroup_reclaimable_memory())
-        cgroup_available = cgroup_limit - cgroup_used
+        cgroup_available = (cgroup_limit - cgroup_used) // cgroup_share
         if cgroup_share > 1:
             own_usage = psutil.Process(os.getpid()).memory_info().rss
             cgroup_available = min(
