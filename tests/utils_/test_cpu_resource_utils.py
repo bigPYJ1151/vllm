@@ -172,8 +172,11 @@ def test_node_memory_counts_cgroup_page_cache_as_available(monkeypatch):
     info = cru.get_memory_node_info(0)
     assert info.total_memory == 16 * GiB_bytes
     assert info.available_memory == 14 * GiB_bytes
-    # Two workers under the same limit each get half of its headroom.
-    assert cru.get_memory_node_info(0, cgroup_share=2).available_memory == 7 * GiB_bytes
+    # Two workers under the same limit each get half of it, less their own
+    # usage, whether or not the other has loaded its model yet.
+    process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=5 * GiB_bytes))
+    monkeypatch.setattr(cru.psutil, "Process", lambda pid: process)
+    assert cru.get_memory_node_info(0, cgroup_share=2).available_memory == 3 * GiB_bytes
 
 
 def test_node_memory_matches_kernel_mem_available(monkeypatch):

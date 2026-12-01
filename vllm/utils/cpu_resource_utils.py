@@ -267,8 +267,9 @@ def _get_node_reserved_memory(node_id: int) -> tuple[int, int]:
 def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeInfo:
     """Total and available memory of a NUMA node, clamped to the cgroup limit.
 
-    cgroup_share: number of workers that will split the cgroup's headroom;
-    the available memory is clamped to this worker's part of it.
+    cgroup_share: number of workers sharing the cgroup limit. Each takes an
+    equal part of it less its own usage, so the split does not depend on
+    whether the others have loaded their models yet.
     """
     if sys.platform == "darwin":
         # MacOS has no memory node
@@ -318,14 +319,19 @@ def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeI
     # reflects host-wide numbers; without this, KV cache sizing would use
     # host RAM instead of the pod's limit. cgroup does not expose
     # per-NUMA-node limits, so we just clamp the totals against the
-    # pod-wide limit here; workers sharing the pod split its headroom.
+    # pod-wide limit here; workers sharing the pod split its limit.
     cgroup_limit = get_cgroup_memory_limit()
     cgroup_usage = get_cgroup_memory_usage()
     if cgroup_limit is not None and cgroup_limit < total_memory:
         total_memory = cgroup_limit
         cgroup_used = max(0, (cgroup_usage or 0) - get_cgroup_reclaimable_memory())
-        cgroup_available = max(0, cgroup_limit - cgroup_used) // cgroup_share
-        available_memory = min(available_memory, cgroup_available)
+        cgroup_available = cgroup_limit - cgroup_used
+        if cgroup_share > 1:
+            own_usage = psutil.Process(os.getpid()).memory_info().rss
+            cgroup_available = min(
+                cgroup_available, cgroup_limit // cgroup_share - own_usage
+            )
+        available_memory = max(0, min(available_memory, cgroup_available))
 
     return MemoryNodeInfo(
         total_memory=total_memory,

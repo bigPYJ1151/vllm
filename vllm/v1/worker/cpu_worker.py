@@ -227,8 +227,9 @@ class CPUWorker(Worker):
             )
         elif self.requested_cpu_memory is None:
             # All of this instance's workers on the host share a cgroup limit.
-            local_workers = self.parallel_config.local_world_size * max(
-                self.parallel_config.data_parallel_size_local, 1
+            local_workers = int(os.environ.get("VLLM_CPU_LOCAL_WORKERS", 0)) or (
+                self.parallel_config.local_world_size
+                * max(self.parallel_config.data_parallel_size_local, 1)
             )
             kv_cache_size, msg = self._measure_kv_cache_size(
                 cpu_core.numa_node,

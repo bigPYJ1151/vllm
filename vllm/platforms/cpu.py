@@ -560,6 +560,15 @@ class CpuPlatform(Platform):
             vllm_config.parallel_config.tensor_parallel_size
         )
 
+        # Workers sharing a cgroup limit split it when sizing their KV caches.
+        # Non-MoE DP engines are later reconfigured as DP=1, so record here,
+        # for the processes this one starts, how many workers run on the host.
+        if parallel_config.data_parallel_size > 1:
+            os.environ["VLLM_CPU_LOCAL_WORKERS"] = str(
+                parallel_config.local_world_size
+                * max(parallel_config.data_parallel_size_local, 1)
+            )
+
         if (
             model_config is not None
             and model_config.use_mla

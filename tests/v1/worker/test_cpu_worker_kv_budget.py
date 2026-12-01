@@ -183,3 +183,11 @@ def test_workers_sharing_a_cgroup_split_its_headroom(monkeypatch):
         monkeypatch, available=32 * GiB, rss_samples=None, local_world_size=2
     )
     assert worker.determine_available_memory() == _kv(16 * GiB, 0)
+
+
+def test_dp_engines_reconfigured_as_dp1_still_split_the_cgroup(monkeypatch):
+    # Non-MoE DP engines see DP=1 in their config; the platform records the
+    # instance's local worker count for them before they are started.
+    monkeypatch.setenv("VLLM_CPU_LOCAL_WORKERS", "2")
+    worker = _worker(monkeypatch, available=32 * GiB, rss_samples=None)
+    assert worker.determine_available_memory() == _kv(16 * GiB, 0)
