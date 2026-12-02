@@ -265,12 +265,13 @@ def _get_node_reserved_memory(node_id: int) -> tuple[int, int]:
 
 
 def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeInfo:
-    """Total and available memory of a NUMA node, clamped to the cgroup limit.
+    """Total and available memory of a NUMA node, clamped to the cgroup limit
+    when one restricts this host.
 
-    cgroup_share: number of workers sharing the cgroup limit. They average
-    its headroom, which already counts the other processes in the cgroup,
-    and none takes more than an equal part of the limit less its own usage,
-    in case the others have not loaded their models yet.
+    cgroup_share: number of workers sharing that limit; ignored without one.
+    They average its headroom, which already counts the other processes in
+    the cgroup, and none takes more than an equal part of the limit less its
+    own usage, in case the others have not loaded their models yet.
     """
     if sys.platform == "darwin":
         # MacOS has no memory node
@@ -316,15 +317,15 @@ def get_memory_node_info(node_id: int = 0, cgroup_share: int = 1) -> MemoryNodeI
         - min(reclaimable_slab // 2, low_watermark),
     )
 
-    # Honor cgroup memory limit (containers / k8s pods). NUMA meminfo
-    # reflects host-wide numbers; without this, KV cache sizing would use
-    # host RAM instead of the pod's limit. cgroup does not expose
-    # per-NUMA-node limits, so we just clamp the totals against the
-    # pod-wide limit here; workers sharing the pod split its limit.
+    # Honor a cgroup memory limit (containers / k8s pods) that restricts
+    # this host. NUMA meminfo reflects host-wide numbers; without this, KV
+    # cache sizing would use host RAM instead of the pod's limit. cgroup does
+    # not expose per-NUMA-node limits, so the pod-wide limit is averaged
+    # across the workers sharing it, which may each sit on their own node.
     cgroup_limit = get_cgroup_memory_limit()
     cgroup_usage = get_cgroup_memory_usage()
-    if cgroup_limit is not None and cgroup_limit < total_memory:
-        total_memory = cgroup_limit
+    if cgroup_limit is not None and cgroup_limit < psutil.virtual_memory().total:
+        total_memory = min(total_memory, cgroup_limit)
         cgroup_used = max(0, (cgroup_usage or 0) - get_cgroup_reclaimable_memory())
         cgroup_available = (cgroup_limit - cgroup_used) // cgroup_share
         if cgroup_share > 1:

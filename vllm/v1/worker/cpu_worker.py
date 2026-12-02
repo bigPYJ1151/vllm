@@ -207,8 +207,8 @@ class CPUWorker(Worker):
         allowed_cpu_list = get_allowed_cpu_list()
         numa_node = allowed_cpu_list[0].numa_node
 
-        # All of this instance's workers on the host share a cgroup limit, so
-        # this worker may only use its part of it.
+        # Under a container memory limit, this instance's workers on the host
+        # average it.
         local_workers = int(os.environ.get("VLLM_CPU_LOCAL_WORKERS", 0)) or (
             self.parallel_config.local_world_size
             * max(self.parallel_config.data_parallel_size_local, 1)

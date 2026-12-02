@@ -149,6 +149,9 @@ def test_node_memory_counts_cgroup_page_cache_as_available(monkeypatch):
     so it must not shrink the memory the CPU worker sizes its KV cache from."""
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(cru.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(
+        cru.psutil, "virtual_memory", lambda: SimpleNamespace(total=128 * GiB_bytes)
+    )
     kib = 1 << 10
     _stub_files(
         monkeypatch,
@@ -182,6 +185,46 @@ def test_node_memory_counts_cgroup_page_cache_as_available(monkeypatch):
     # case the other has not loaded its model yet.
     rss["value"] = 5 * GiB_bytes
     assert cru.get_memory_node_info(0, cgroup_share=2).available_memory == 3 * GiB_bytes
+
+
+@pytest.mark.parametrize(
+    ("limit_gib", "available_gib"),
+    [(None, 64), (100, 45), (128, 64)],
+    ids=["no-limit", "limit-above-node", "limit-at-host-ram"],
+)
+def test_cgroup_limit_is_averaged_only_when_it_restricts_the_host(
+    monkeypatch, limit_gib, available_gib
+):
+    """Two workers on their own 64 GiB nodes of a 128 GiB host. A 100 GiB
+    container limit fits each node, yet both together exceed it, so they
+    average its 90 GiB of headroom; without a limit below the host's RAM,
+    each keeps its whole node."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cru.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(
+        cru.psutil, "virtual_memory", lambda: SimpleNamespace(total=128 * GiB_bytes)
+    )
+    process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=GiB_bytes))
+    monkeypatch.setattr(cru.psutil, "Process", lambda pid: process)
+    _stub_files(
+        monkeypatch,
+        {
+            "/sys/devices/system/node/node0/meminfo": "".join(
+                f"Node 0 {key}: {64 * GiB_bytes // 1024} kB\n"
+                for key in ("MemTotal", "MemFree")
+            )
+            + "Node 0 Active(file): 0 kB\nNode 0 Inactive(file): 0 kB\n"
+            + "Node 0 SReclaimable: 0 kB\n",
+            "/proc/zoneinfo": None,
+            _V2_LIMIT_PATH: "max\n" if limit_gib is None else f"{limit_gib << 30}\n",
+            _V2_USAGE_PATH: f"{10 * GiB_bytes}\n",
+            "/sys/fs/cgroup/memory.stat": f"anon {10 * GiB_bytes}\n",
+            _V1_LIMIT_PATH: None,
+        },
+    )
+
+    info = cru.get_memory_node_info(0, cgroup_share=2)
+    assert info.available_memory == available_gib * GiB_bytes
 
 
 def test_node_memory_matches_kernel_mem_available(monkeypatch):
