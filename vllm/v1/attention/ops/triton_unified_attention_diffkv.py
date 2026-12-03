@@ -28,6 +28,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
@@ -48,8 +49,10 @@ is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 
 # Whole-verify split-KV grouping: one program covers all q tokens of a
 # spec-decode verify request (BLOCK_M = q_len * GQA group, capped at 128).
+# Triton-CPU lowers tl.dot to AMX (8 tile registers); BLOCK_M >= 64 fails
+# register allocation there.
 _SPEC_3D_MAX_Q = 16
-_SPEC_3D_BLOCK_M = 128
+_SPEC_3D_BLOCK_M = 32 if current_platform.is_cpu() else 128
 _SPEC_3D_NUM_WARPS = 8
 _SPEC_3D_TILE = 16
 
