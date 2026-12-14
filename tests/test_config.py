@@ -1261,6 +1261,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     default_breakable_cudagraph_architectures.cache_clear()
 
     model_config = SimpleNamespace(
@@ -1323,6 +1324,7 @@ def test_breakable_cudagraph_platform_default(
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: is_rocm)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     default_breakable_cudagraph_architectures.cache_clear()
     config = SimpleNamespace(
         model_config=SimpleNamespace(architectures=[architecture]),
