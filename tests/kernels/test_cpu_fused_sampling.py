@@ -699,3 +699,39 @@ class TestCpuExactTopkTopp:
 
         with ThreadPoolExecutor(2 * len(cases)) as pool:
             assert all(pool.map(run, cases * 2))
+
+
+class TestDraftGreedyArgmax:
+    """`greedy_argmax` (used to pick draft tokens) splits each row into vocab
+    chunks on CPU; it must still match a NaN-as-minus-inf argmax exactly."""
+
+    @staticmethod
+    def _reference(logits: torch.Tensor) -> torch.Tensor:
+        return logits.masked_fill(logits.isnan(), float("-inf")).argmax(dim=-1)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("vocab_size", [4096, 248320, 248321])
+    @pytest.mark.parametrize("batch_size", [0, 1, 5])
+    def test_matches_argmax(self, dtype, vocab_size, batch_size):
+        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+        logits = torch.randn(batch_size, vocab_size).to(dtype)
+        torch.testing.assert_close(greedy_argmax(logits), self._reference(logits))
+
+    def test_ties_take_first_index_across_chunks(self):
+        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+        logits = torch.zeros(2, 248321)
+        logits[0, [200000, 7, 248320]] = 5.0
+        logits[1, [248320, 130000]] = 5.0
+        assert greedy_argmax(logits).tolist() == [7, 130000]
+
+    def test_nan_is_never_selected(self):
+        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+        logits = torch.randn(3, 248320)
+        logits[0, 10] = float("nan")
+        logits[1, :] = float("nan")
+        logits[1, 99] = 0.0
+        torch.testing.assert_close(greedy_argmax(logits), self._reference(logits))
+        assert greedy_argmax(logits)[1].item() == 99
