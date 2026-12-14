@@ -556,7 +556,14 @@ def test_cpu_model_state_ngram_views_and_zero_reqs() -> None:
 @pytest.mark.parametrize(
     ("overrides", "has_amx", "has_triton", "expected_exc", "match"),
     [
-        ({}, False, True, NotImplementedError, "AMX"),
+        ({}, False, True, NotImplementedError, "AMX support"),
+        (
+            {"missing_qsa_kernels": True},
+            True,
+            True,
+            NotImplementedError,
+            "does not include",
+        ),
         ({"dtype": torch.float16}, True, True, NotImplementedError, "BF16"),
         (
             {
@@ -604,7 +611,9 @@ def test_cpu_verify_config_rejects_unsupported_runtime(
         current_platform, "get_cpu_architecture", lambda: CpuArchEnum.X86
     )
     monkeypatch.setattr(torch.cpu, "_is_amx_tile_supported", lambda: has_amx)
-    if has_amx:
+    if overrides.get("missing_qsa_kernels"):
+        monkeypatch.setattr(torch.ops, "_C", SimpleNamespace())
+    elif has_amx:
         monkeypatch.setattr(
             torch.ops._C, "qsa_sparse_attention_cpu", object(), raising=False
         )
