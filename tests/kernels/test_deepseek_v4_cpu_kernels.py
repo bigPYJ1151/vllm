@@ -1551,3 +1551,51 @@ def test_cpu_swa_builder_decode_step_reads_every_layer_type():
     assert md.num_decode_tokens == 2
     assert md.tile_sched_c1a is None
     assert md.tile_sched_c2a is None
+
+
+# ---------------------------------------------------------------------------
+# topk_transform_512_cpu (topk.cpp) page mode, as used by the DeepSeek-V4
+# sparse indexer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not _op_available("topk_transform_512_cpu"),
+    reason="topk_transform_512_cpu is not built in",
+)
+def test_topk_transform_page_mode_selects_every_position_of_short_rows():
+    """Rows no longer than 512 select every position in order, whatever their
+    scores; non-finite scores are not filtered in page mode."""
+    page_size = 64
+    seq_len = 300
+    scores = torch.randn(1, 640)
+    scores[0, 7] = float("-inf")
+    scores[0, 11] = float("nan")
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    page_table = torch.tensor([[3, 9, 4, 1, 7, 0, 2, 5, 6, 8]], dtype=torch.int32)
+    out_page = torch.empty((1, 512), dtype=torch.int32)
+    out_raw = torch.empty((1, 512), dtype=torch.int32)
+    torch.ops._C.topk_transform_512_cpu(
+        scores, seq_lens, page_table, out_page, page_size, out_raw
+    )
+    raw = torch.arange(seq_len, dtype=torch.int32)
+    expected_page = page_table[0, raw // page_size] * page_size + raw % page_size
+    assert out_raw[0, :seq_len].tolist() == raw.tolist()
+    assert out_page[0, :seq_len].tolist() == expected_page.tolist()
+    assert (out_raw[0, seq_len:] == -1).all()
+    assert (out_page[0, seq_len:] == -1).all()
+
+
+@pytest.mark.skipif(
+    not _op_available("topk_transform_512_cpu"),
+    reason="topk_transform_512_cpu is not built in",
+)
+def test_topk_transform_page_mode_selects_top_512_of_long_rows():
+    seq_len = 1000
+    scores = torch.randperm(seq_len).to(torch.float32).unsqueeze(0)
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    page_table = torch.arange(16, dtype=torch.int32).unsqueeze(0)
+    out_page = torch.empty((1, 512), dtype=torch.int32)
+    torch.ops._C.topk_transform_512_cpu(scores, seq_lens, page_table, out_page, 64, None)
+    expected = torch.topk(scores[0], 512).indices
+    assert sorted(out_page[0].tolist()) == sorted(expected.tolist())
