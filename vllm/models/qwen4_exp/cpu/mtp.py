@@ -13,6 +13,7 @@ from collections.abc import Iterable
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
@@ -144,6 +145,56 @@ def _make_draft_vllm_config(
     # independently resolved draft quant config after replacement.
     draft_vllm_config.quant_config = draft_quant_config
     return draft_vllm_config
+
+
+_FP8_BLOCK = 128
+
+
+class _Fp8DraftLMHead:
+    """Block-FP8 copy of the shared (BF16) LM head, used only for drafting.
+
+    The vocab projection reads ~1 GB per draft step and dominates draft cost on
+    CPU; FP8 halves that. The target still verifies with the original head, so
+    this can only change which drafts get accepted, never the output.
+    """
+
+    def __init__(self, lm_head: ParallelLMHead) -> None:
+        weight = lm_head.weight.data
+        num_rows, hidden = weight.shape
+        if hidden % _FP8_BLOCK:
+            raise ValueError(f"hidden size {hidden} is not a multiple of 128")
+        pad = (-num_rows) % _FP8_BLOCK
+        blocks = F.pad(weight.float(), (0, 0, 0, pad)).view(
+            (num_rows + pad) // _FP8_BLOCK,
+            _FP8_BLOCK,
+            hidden // _FP8_BLOCK,
+            _FP8_BLOCK,
+        )
+        scale = (
+            blocks.abs().amax(dim=(1, 3)).clamp(min=1e-12)
+            / torch.finfo(torch.float8_e4m3fn).max
+        )
+        quantized = (blocks / scale[:, None, :, None]).to(torch.float8_e4m3fn)
+        self.weight = torch.ops._C.convert_weight_packed(
+            quantized.view(num_rows + pad, hidden)
+        )
+        self.scale = scale
+        self.num_rows = num_rows
+        # Attributes LogitsProcessor reads from the head it is given.
+        self.tp_size = lm_head.tp_size
+        self.shard_indices = lm_head.shard_indices
+        self.quant_method = self
+
+    def apply(
+        self,
+        layer: object,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        logits = torch.ops._C.fp8_scaled_mm_cpu(
+            x, self.weight, self.scale, [_FP8_BLOCK, _FP8_BLOCK], bias, x.dtype, True
+        )
+        return logits[:, : self.num_rows]
 
 
 class Qwen4ExpMultiTokenPredictor(nn.Module):
@@ -304,6 +355,7 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         )
         # Installed from the target by `load_eagle_model`.
         self.lm_head: ParallelLMHead | None = None
+        self._draft_lm_head: _Fp8DraftLMHead | None = None
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -337,7 +389,10 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         assert self.lm_head is not None, (
             "lm_head must be shared from the target model before inference"
         )
-        return self.logits_processor(self.lm_head, hidden_states)
+        if self._draft_lm_head is None:
+            # The head is shared from the target after loading.
+            self._draft_lm_head = _Fp8DraftLMHead(self.lm_head)
+        return self.logits_processor(self._draft_lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
