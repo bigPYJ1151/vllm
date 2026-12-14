@@ -96,18 +96,9 @@ def _ref_combine_and_mix(
     return comb, block_in, new_inj
 
 
-@pytest.mark.parametrize(
-    ("num_tokens", "unit_injection", "per_branch_norm"),
-    [(1, False, True), (16, True, False)],
-)
-def test_gated_residual_eager_and_compiled_parity(
-    dist_init: None,
-    num_tokens: int,
-    unit_injection: bool,
-    per_branch_norm: bool,
-) -> None:
-    del dist_init
-    torch.manual_seed(3)
+def _make_gated_residual(
+    per_branch_norm: bool, use_combine: bool, fused: bool
+) -> GatedResidual:
     hc, hs, lowrank = 4, 256, 32
     cfg = HyperConnectionConfig(
         hidden_size=hs,
@@ -117,7 +108,7 @@ def test_gated_residual_eager_and_compiled_parity(
         rms_norm_eps=EPS,
         params_dtype=torch.bfloat16,
     )
-    gr = GatedResidual(cfg, use_combine=True)
+    gr = GatedResidual(cfg, use_combine=use_combine)
     with torch.no_grad():
         gr.hc_norm.weight.copy_(torch.randn_like(gr.hc_norm.weight))
         for p in gr.parameters():
@@ -127,6 +118,41 @@ def test_gated_residual_eager_and_compiled_parity(
         qm = getattr(mod, "quant_method", None)
         if qm is not None:
             qm.process_weights_after_loading(mod)
+    if fused:
+        gr.process_weights_after_loading()
+        assert gr._packed_down_weight is not None
+    return gr
+
+
+requires_fused_hc = pytest.mark.skipif(
+    not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"),
+    reason="fused HyperConnection CPU kernel is not built",
+)
+
+
+@pytest.mark.parametrize(
+    "fused",
+    [False, pytest.param(True, marks=requires_fused_hc)],
+    ids=["torch", "fused"],
+)
+@pytest.mark.parametrize(
+    ("num_tokens", "unit_injection", "per_branch_norm"),
+    [(1, False, True), (4, False, True), (16, True, False), (40, False, True)],
+)
+def test_gated_residual_eager_and_compiled_parity(
+    dist_init: None,
+    fused: bool,
+    num_tokens: int,
+    unit_injection: bool,
+    per_branch_norm: bool,
+) -> None:
+    """The fused CPU kernel (decode-sized batches on the VNNI GEMV path, larger
+    ones on ATen GEMMs) and the Inductor-compiled PyTorch path must both match
+    the reference HC combine + mix."""
+    del dist_init
+    torch.manual_seed(3)
+    gr = _make_gated_residual(per_branch_norm, use_combine=True, fused=fused)
+    hc, hs = gr.hc_count, gr.hidden_size
 
     residual = torch.randn(num_tokens, hc * hs, dtype=torch.bfloat16)
     block_out = torch.randn(num_tokens, hs, dtype=torch.bfloat16)
@@ -142,6 +168,30 @@ def test_gated_residual_eager_and_compiled_parity(
     for compiled, eager in zip(compiled_out, eager_out):
         assert compiled is not None and eager is not None
         torch.testing.assert_close(compiled, eager, rtol=1e-2, atol=1e-2)
+
+
+@requires_fused_hc
+@pytest.mark.parametrize("use_combine", [True, False], ids=["layer", "final-mixer"])
+def test_fused_gated_residual_mix_matches_torch(dist_init: None, use_combine: bool):
+    """`mix` without a pending block output (first layer, final mixer) keeps the
+    input state and only produces the next block input."""
+    del dist_init
+    torch.manual_seed(5)
+    fused = _make_gated_residual(True, use_combine=use_combine, fused=True)
+    plain = _make_gated_residual(True, use_combine=use_combine, fused=False)
+    plain.load_state_dict(fused.state_dict())
+    hidden = torch.randn(3, fused.hc_count * fused.hidden_size, dtype=torch.bfloat16)
+
+    out_hidden, block_input, injection = fused.mix(hidden)
+    ref_hidden, ref_block_input, ref_injection = plain.mix(hidden)
+
+    assert out_hidden is hidden
+    torch.testing.assert_close(block_input, ref_block_input, rtol=1e-2, atol=1e-2)
+    if use_combine:
+        assert injection is not None and ref_injection is not None
+        torch.testing.assert_close(injection, ref_injection, rtol=1e-2, atol=1e-2)
+    else:
+        assert injection is None and ref_injection is None
 
 
 @requires_triton_cpu
@@ -745,6 +795,7 @@ def test_topk_raw_mode_skips_non_finite_scores(seq_len: int) -> None:
     finite = [i for i in range(seq_len) if i not in (1, 3, 5)]
     expected = finite[-4:] + [-1] * (4 - len(finite[-4:]))
     assert out_raw[0].tolist() == expected
+
 
 @requires_amx_qsa
 @pytest.mark.parametrize(

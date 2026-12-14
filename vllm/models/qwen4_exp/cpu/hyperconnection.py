@@ -4,9 +4,10 @@
 
 Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606). This CPU variant
-delays each HC combine to the following HC mix boundary. HC glue ops remain
-plain PyTorch so CPU torch.compile (Inductor) fuses them; projections remain
-standard vLLM Linear modules.
+delays each HC combine to the following HC mix boundary. On AVX-512 BF16
+builds the whole combine + mix runs as one C++ op
+(`hc_gated_residual_mix_cpu`); otherwise the glue stays plain PyTorch so CPU
+torch.compile (Inductor) fuses it. Projections remain vLLM Linear modules.
 
 Hidden states between layers have shape `[..., HC*HS]` with HS inner
 (HC outer, HS inner — checkpoint-native layout).
@@ -25,6 +26,7 @@ Typical usage inside a transformer decoder layer:
 import torch
 from torch import nn
 
+from vllm import _cpu_ops as ops
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -35,6 +37,12 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+
+
+def _pack_vnni16(weight: torch.Tensor) -> torch.Tensor:
+    """[N, K] -> [N / 16, K / 2, 16, 2] for 16-output BF16 dot products."""
+    n, k = weight.shape
+    return weight.view(n // 16, 16, k // 2, 2).permute(0, 2, 1, 3).contiguous()
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +124,63 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
+        # The fused CPU kernel reads the plain projection weights plus VNNI
+        # copies built after loading, so skip the generic CPU GEMM packing.
+        self._down_proj._cpu_skip_gemm_dispatch = True
+        self.input_mix_weight_up._cpu_skip_gemm_dispatch = True
+        self._packed_down_weight: torch.Tensor | None = None
+        self._packed_up_weight: torch.Tensor | None = None
+
+    @property
+    def _down_proj(self) -> nn.Module:
+        if self.use_combine:
+            return self.input_mix_weight_down_block_inject
+        return self.input_mix_weight_down
+
+    def process_weights_after_loading(self) -> None:
+        down_weight = self._down_proj.weight
+        up_weight = self.input_mix_weight_up.weight
+        if (
+            not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu")
+            or down_weight.dtype != torch.bfloat16
+            or down_weight.is_meta
+            or down_weight.shape[0] % 16
+            or up_weight.shape[0] % 16
+            or self.hc_lowrank % 16
+            or self.hidden_size % 16
+        ):
+            return
+        self._packed_down_weight = _pack_vnni16(down_weight.data)
+        self._packed_up_weight = _pack_vnni16(up_weight.data)
+        # Batches above the GEMV size (prefill) use prepacked oneDNN GEMMs.
+        self._down_handler = ops.create_onednn_mm(down_weight.data.t(), 32)
+        self._up_handler = ops.create_onednn_mm(up_weight.data.t(), 32)
+
+    def _fused_mix(
+        self,
+        hidden_states: torch.Tensor,
+        block_output: torch.Tensor | None,
+        injection: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        assert self._packed_down_weight is not None
+        assert self._packed_up_weight is not None
+        combined, block_input, new_injection = ops.hc_gated_residual_mix_cpu(
+            hidden_states,
+            block_output,
+            injection,
+            self.hc_norm.weight,
+            self._packed_down_weight,
+            self._packed_up_weight,
+            self._down_handler,
+            self._up_handler,
+            self.hc_count,
+            self.hc_lowrank,
+            self.config.rms_norm_eps,
+            self.hc_count if self.use_combine else 0,
+        )
+        if block_output is None:
+            combined = hidden_states
+        return combined, block_input, new_injection if self.use_combine else None
 
     def _grouped_norm(self, x: torch.Tensor) -> torch.Tensor:
         grouped = x.unflatten(-1, (self.hc_count, self.hidden_size)).to(torch.float32)
@@ -152,6 +217,8 @@ class GatedResidual(nn.Module):
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self._packed_down_weight is not None:
+            return self._fused_mix(hidden_states, None, None)
         xn = self._grouped_norm(hidden_states)
         block_input, injection = self._mix_from_norm(xn)
         return hidden_states, block_input, injection
@@ -169,6 +236,8 @@ class GatedResidual(nn.Module):
         module's input RMSNorm by Inductor. A missing injection applies the
         block output to every stream with unit weight.
         """
+        if self._packed_down_weight is not None:
+            return self._fused_mix(hidden_states, prev_block_output, prev_injection)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         xn = self._grouped_norm(hidden_states)
         block_input, injection = self._mix_from_norm(xn)
