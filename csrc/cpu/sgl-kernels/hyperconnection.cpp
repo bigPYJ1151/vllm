@@ -146,8 +146,9 @@ void gemv(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
           int64_t n, int64_t k) {
   const int64_t blocks = at::divup(n, block_size_n());
   const int64_t pairs = k / 2;
-  const int64_t splits = num_k_splits(blocks, pairs, 256);
-  const int64_t split_pairs = at::divup(pairs, splits);
+  const int64_t split_pairs =
+      at::divup(pairs, num_k_splits(blocks, pairs, 256));
+  const int64_t splits = at::divup(pairs, split_pairs);
   float* partial = splits > 1 ? scratch(splits * n) : nullptr;
   at::parallel_for(0, blocks * splits, 0, [&](int64_t begin, int64_t end) {
     for (int64_t task = begin; task < end; ++task) {
@@ -194,8 +195,13 @@ void gemm(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t mb = at::divup(rows, BLOCK_M);
   const int64_t nb = at::divup(n, BLOCK_N);
-  const int64_t splits = num_k_splits(mb * nb, k / TILE_K, 16);
-  const int64_t split_k = at::divup(k / TILE_K, splits) * TILE_K;
+  // convert_weight_packed guarantees K is a multiple of TILE_K. Recount the
+  // splits after rounding their size up so that none is empty.
+  const int64_t k_tiles = k / TILE_K;
+  const int64_t split_tiles =
+      at::divup(k_tiles, num_k_splits(mb * nb, k_tiles, 16));
+  const int64_t splits = at::divup(k_tiles, split_tiles);
+  const int64_t split_k = split_tiles * TILE_K;
   float* partial = splits > 1 ? scratch(splits * rows * n) : nullptr;
   at::parallel_for(0, nb * splits * mb, 0, [&](int64_t begin, int64_t end) {
     alignas(64) float tile[BLOCK_M * BLOCK_N];
@@ -206,9 +212,6 @@ void gemm(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
       const int64_t m_size = std::min(BLOCK_M, rows - m0);
       const int64_t k0 = split * split_k;
       const int64_t k_size = std::min(split_k, k - k0);
-      if (k_size <= 0) {
-        continue;
-      }
       int64_t block_n;
       const at::BFloat16* wb = packed_block(w, n, k, block, block_n);
       at::native::cpublas::brgemm(m_size, block_n, k_size, k, block_n, BLOCK_N,

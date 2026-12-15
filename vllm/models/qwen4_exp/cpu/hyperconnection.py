@@ -6,8 +6,9 @@ Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606). This CPU variant
 delays each HC combine to the following HC mix boundary. On AVX-512 BF16
 builds the whole combine + mix runs as one C++ op
-(`hc_gated_residual_mix_cpu`); otherwise the glue stays plain PyTorch so CPU
-torch.compile (Inductor) fuses it. Projections remain vLLM Linear modules.
+(`hc_gated_residual_mix_cpu`) over projection weights packed once after
+loading; otherwise the glue stays plain PyTorch around the vLLM Linear
+projections so CPU torch.compile (Inductor) fuses it.
 
 Hidden states between layers have shape `[..., HC*HS]` with HS inner
 (HC outer, HS inner — checkpoint-native layout).
@@ -118,10 +119,11 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
-        # The fused CPU kernel packs the projection weights itself after
-        # loading, so skip the generic CPU GEMM packing.
-        self._down_proj._cpu_skip_gemm_dispatch = True
-        self.input_mix_weight_up._cpu_skip_gemm_dispatch = True
+        if hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"):
+            # The fused CPU kernel packs the projection weights itself after
+            # loading, so skip the generic CPU GEMM packing.
+            self._down_proj._cpu_skip_gemm_dispatch = True
+            self.input_mix_weight_up._cpu_skip_gemm_dispatch = True
         self._packed_down_weight: torch.Tensor | None = None
         self._packed_up_weight: torch.Tensor | None = None
 
@@ -134,12 +136,16 @@ class GatedResidual(nn.Module):
     def process_weights_after_loading(self) -> None:
         down_weight = self._down_proj.weight
         up_weight = self.input_mix_weight_up.weight
+        # convert_weight_packed needs 16-row and 32-column multiples; a
+        # weight that is no longer 2D was already packed and freed.
         if (
             not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu")
             or down_weight.dtype != torch.bfloat16
             or down_weight.is_meta
+            or down_weight.dim() != 2
             or down_weight.shape[0] % 16
             or up_weight.shape[0] % 16
+            or self.hyper_hidden_size % 32
             or self.hc_lowrank % 32
             or self.hidden_size % 16
         ):
@@ -227,8 +233,9 @@ class GatedResidual(nn.Module):
 
         `hidden_states` is the multi-stream state from before the pending
         block's mix. Its combine with `block_output` is fused with this
-        module's input RMSNorm by Inductor. A missing injection applies the
-        block output to every stream with unit weight.
+        module's input RMSNorm (by the C++ op, or by Inductor on the PyTorch
+        path). A missing injection applies the block output to every stream
+        with unit weight.
         """
         if self._packed_down_weight is not None:
             return self._fused_mix(hidden_states, prev_block_output, prev_injection)

@@ -97,11 +97,15 @@ def _ref_combine_and_mix(
 
 
 def _make_gated_residual(
-    per_branch_norm: bool, use_combine: bool, fused: bool
+    per_branch_norm: bool,
+    use_combine: bool,
+    fused: bool,
+    hs: int = 256,
+    lowrank: int = 32,
 ) -> GatedResidual:
-    """Same weights for every call with the same flags; fused modules pack
+    """Same weights for every call with the same arguments; fused modules pack
     their projections for the C++ kernel and free the plain weights."""
-    hc, hs, lowrank = 4, 256, 32
+    hc = 4
     cfg = HyperConnectionConfig(
         hidden_size=hs,
         hc_count=hc,
@@ -127,8 +131,9 @@ def _make_gated_residual(
 
 
 requires_fused_hc = pytest.mark.skipif(
-    not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"),
-    reason="fused HyperConnection CPU kernel is not built",
+    not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu")
+    or not torch.cpu._is_amx_tile_supported(),
+    reason="fused HyperConnection CPU kernel needs an AMX build and host",
 )
 
 
@@ -194,6 +199,51 @@ def test_fused_gated_residual_mix_matches_torch(dist_init: None, use_combine: bo
         torch.testing.assert_close(injection, ref_injection, rtol=1e-2, atol=1e-2)
     else:
         assert injection is None and ref_injection is None
+
+
+@requires_fused_hc
+@pytest.mark.parametrize("num_tokens", [1, 4, 64])
+def test_fused_gated_residual_model_shape(dist_init: None, num_tokens: int):
+    """Qwen4-35B-A3B shapes: the 272 x 8192 down projection splits K across
+    threads for both the decode GEMV and the AMX GEMM path."""
+    del dist_init
+    torch.manual_seed(7)
+    kwargs = dict(per_branch_norm=True, use_combine=True, hs=2048, lowrank=256)
+    plain = _make_gated_residual(fused=False, **kwargs)
+    fused = _make_gated_residual(fused=True, **kwargs)
+    residual = torch.randn(num_tokens, 4 * 2048, dtype=torch.bfloat16)
+    block_out = torch.randn(num_tokens, 2048, dtype=torch.bfloat16)
+    inj = torch.randn(num_tokens, 4, dtype=torch.bfloat16)
+
+    out = fused.combine_and_mix(residual, block_out, inj)
+    ref = plain.combine_and_mix(residual, block_out, inj)
+    for actual, expected in zip(out, ref):
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_fused_hc
+def test_fused_gated_residual_uneven_k_splits(dist_init: None):
+    """K = 10304 is 322 tiles of 32: with 16 threads the split size rounds up to
+    17 tiles, so 20 splits would leave the last one empty. Repeated calls must
+    not pick up partial sums left in the split scratch by an earlier call."""
+    del dist_init
+    kwargs = dict(per_branch_norm=True, use_combine=True, hs=2576, lowrank=32)
+    plain = _make_gated_residual(fused=False, **kwargs)
+    fused = _make_gated_residual(fused=True, **kwargs)
+    num_threads = torch.get_num_threads()
+    torch.set_num_threads(16)
+    try:
+        for seed in range(2):
+            torch.manual_seed(seed)
+            residual = torch.randn(4, 4 * 2576, dtype=torch.bfloat16)
+            block_out = torch.randn(4, 2576, dtype=torch.bfloat16)
+            inj = torch.randn(4, 4, dtype=torch.bfloat16)
+            out = fused.combine_and_mix(residual, block_out, inj)
+            ref = plain.combine_and_mix(residual, block_out, inj)
+            for actual, expected in zip(out, ref):
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    finally:
+        torch.set_num_threads(num_threads)
 
 
 @requires_triton_cpu
