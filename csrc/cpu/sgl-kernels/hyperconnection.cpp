@@ -8,9 +8,11 @@
 // batches use the prepacked oneDNN GEMMs. Intermediate roundings to BF16 match
 // the PyTorch reference in vllm/models/qwen4_exp/cpu/hyperconnection.py.
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <tuple>
+#include <vector>
 
 #include "common.h"
 #include "vec.h"
@@ -102,16 +104,31 @@ void combine_and_norm(const at::BFloat16* hidden,
 
 // out[m, n] = sum_k x[m, k] * w[n, k] for rows <= kMaxGemvRows, with w packed
 // as [N / 16][K / 2][16][2] so one dot-product instruction yields 16 outputs.
+// Narrow outputs (the down projection) have fewer 16-column blocks than
+// threads, so K is split into about four tasks per thread for load balance and
+// the FP32 partial sums are reduced after.
 void gemv_vnni(const at::BFloat16* x, const at::BFloat16* packed_weight,
                at::BFloat16* out, int64_t rows, int64_t n, int64_t k) {
-  at::parallel_for(0, n / 16, 0, [&](int64_t begin, int64_t end) {
+  constexpr int64_t kTasksPerThread = 4;
+  constexpr int64_t kMinSplitPairs = 256;
+  const int64_t blocks = n / 16;
+  const int64_t pairs = k / 2;
+  const int64_t splits =
+      std::min(at::divup(at::get_num_threads() * kTasksPerThread, blocks),
+               std::max<int64_t>(1, pairs / kMinSplitPairs));
+  const int64_t split_pairs = at::divup(pairs, splits);
+  std::vector<float> partial(splits * rows * n);
+  at::parallel_for(0, blocks * splits, 0, [&](int64_t begin, int64_t end) {
     __m512 acc[kMaxGemvRows];
-    for (int64_t block = begin; block < end; ++block) {
+    for (int64_t task = begin; task < end; ++task) {
+      const int64_t block = task / splits;
+      const int64_t split = task % splits;
       for (int64_t m = 0; m < rows; ++m) {
         acc[m] = _mm512_setzero_ps();
       }
       const at::BFloat16* w = packed_weight + block * k * 16;
-      for (int64_t pair = 0; pair < k / 2; ++pair) {
+      const int64_t pair_end = std::min(pairs, (split + 1) * split_pairs);
+      for (int64_t pair = split * split_pairs; pair < pair_end; ++pair) {
         const __m512bh wv = (__m512bh)_mm512_loadu_si512(w + pair * 32);
         for (int64_t m = 0; m < rows; ++m) {
           int32_t xv;
@@ -121,10 +138,28 @@ void gemv_vnni(const at::BFloat16* x, const at::BFloat16* packed_weight,
         }
       }
       for (int64_t m = 0; m < rows; ++m) {
-        store_bf16x16(out + m * n + block * 16, acc[m]);
+        if (splits == 1) {
+          store_bf16x16(out + m * n + block * 16, acc[m]);
+        } else {
+          _mm512_storeu_ps(&partial[(split * rows + m) * n + block * 16],
+                           acc[m]);
+        }
       }
     }
   });
+  if (splits == 1) {
+    return;
+  }
+  for (int64_t m = 0; m < rows; ++m) {
+    for (int64_t c = 0; c < n; c += 16) {
+      __m512 sum = _mm512_loadu_ps(&partial[m * n + c]);
+      for (int64_t split = 1; split < splits; ++split) {
+        sum = _mm512_add_ps(
+            sum, _mm512_loadu_ps(&partial[(split * rows + m) * n + c]));
+      }
+      store_bf16x16(out + m * n + c, sum);
+    }
+  }
 }
 
 at::Tensor project(const at::Tensor& x, const at::Tensor& packed_weight,
