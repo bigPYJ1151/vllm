@@ -13,10 +13,12 @@
 #include <vector>
 
 #include "common.h"
+#include "gemm.h"
 #include "packed_linear.h"
 #include "vec.h"
 
-// Defined in csrc/cpu/sgl-kernels/moe.cpp.
+// Defined in csrc/cpu/sgl-kernels/gemm_fp8.cpp (declared in gemm.h) and
+// csrc/cpu/sgl-kernels/moe.cpp.
 void fused_experts_cpu(at::Tensor& out, at::Tensor& hidden_states,
                        at::Tensor& w1, at::Tensor& w2, at::Tensor& topk_weights,
                        at::Tensor& topk_ids, int64_t moe_comp_method,
@@ -41,6 +43,9 @@ using fVec = at::vec::Vectorized<float>;
 
 constexpr int64_t kFp8W8A16 = 2;
 constexpr int64_t kSiluAndMul = 0;
+// Up to this many tokens the routed experts skip fused_experts_cpu's token
+// sorting and padding and run as two passes of FP8 GEMVs.
+constexpr int64_t kMaxSmallBatchTokens = 4;
 
 inline float round_bf16(float v) {
   return static_cast<float>(static_cast<at::BFloat16>(v));
@@ -124,6 +129,89 @@ void add_gated(const at::BFloat16* x, const at::BFloat16* gate_weight,
   });
 }
 
+// Routed experts for a few tokens, with the same FP8 micro-kernel, activation
+// and BF16 rounding as fused_experts_cpu. Pass 1 computes the gate and up
+// blocks of every (token, expert) pair and applies SiLU-and-mul; pass 2
+// computes each 32-column output block of a token over its experts and sums
+// them with the routing weights.
+void routed_experts_small(const at::BFloat16* x, const at::Float8_e4m3fn* w13,
+                          const at::Float8_e4m3fn* w2, const float* w13_scale,
+                          const float* w2_scale, const float* topk_weights,
+                          const int32_t* topk_ids, at::BFloat16* out,
+                          int64_t tokens, int64_t top_k, int64_t hidden,
+                          int64_t inter, int64_t block_n, int64_t block_k) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t pairs = tokens * top_k;
+  const int64_t inter_blocks = inter / BLOCK_N;
+  const int64_t hidden_blocks = hidden / BLOCK_N;
+  const int64_t blocks_per_scale = block_n / BLOCK_N;
+  const int64_t w13_scale_k = hidden / block_k;
+  const int64_t w2_scale_k = inter / block_k;
+  at::Tensor act_buffer = at::empty({pairs, inter}, at::kBFloat16);
+  at::BFloat16* act = act_buffer.data_ptr<at::BFloat16>();
+
+  at::parallel_for(0, pairs * inter_blocks, 0, [&](int64_t begin, int64_t end) {
+    alignas(64) at::BFloat16 gate[BLOCK_N];
+    alignas(64) at::BFloat16 up[BLOCK_N];
+    for (int64_t task = begin; task < end; ++task) {
+      const int64_t pair = task / inter_blocks;
+      const int64_t nb = task % inter_blocks;
+      const int64_t expert = topk_ids[pair];
+      const at::BFloat16* a = x + pair / top_k * hidden;
+      for (int64_t half = 0; half < 2; ++half) {
+        const int64_t b = nb + half * inter_blocks;
+        tinygemm_kernel<at::BFloat16>(
+            a, w13 + (expert * 2 * inter + b * BLOCK_N) * hidden,
+            half == 0 ? gate : up, /*Btmp=*/nullptr, /*Ctmp=*/nullptr,
+            /*Bbias=*/nullptr,
+            w13_scale +
+                (expert * (2 * inter / block_n) + b / blocks_per_scale) *
+                    w13_scale_k,
+            /*M=*/1, BLOCK_N, hidden, hidden, BLOCK_N, BLOCK_N, /*brg=*/false,
+            block_k);
+      }
+      for (int64_t c = 0; c < BLOCK_N; c += 16) {
+        const fVec g(load_bf16x16(gate + c));
+        const fVec u(load_bf16x16(up + c));
+        store_bf16x16(act + pair * inter + nb * BLOCK_N + c,
+                      __m512(fast_silu(g) * u));
+      }
+    }
+  });
+
+  at::parallel_for(
+      0, tokens * hidden_blocks, 0, [&](int64_t begin, int64_t end) {
+        alignas(64) at::BFloat16 expert_out[BLOCK_N];
+        for (int64_t task = begin; task < end; ++task) {
+          const int64_t t = task / hidden_blocks;
+          const int64_t ob = task % hidden_blocks;
+          __m512 acc0 = _mm512_setzero_ps();
+          __m512 acc1 = _mm512_setzero_ps();
+          for (int64_t i = 0; i < top_k; ++i) {
+            const int64_t pair = t * top_k + i;
+            const int64_t expert = topk_ids[pair];
+            tinygemm_kernel<at::BFloat16>(
+                act + pair * inter,
+                w2 + (expert * hidden + ob * BLOCK_N) * inter, expert_out,
+                /*Btmp=*/nullptr, /*Ctmp=*/nullptr, /*Bbias=*/nullptr,
+                w2_scale +
+                    (expert * (hidden / block_n) + ob / blocks_per_scale) *
+                        w2_scale_k,
+                /*M=*/1, BLOCK_N, inter, inter, BLOCK_N, BLOCK_N, /*brg=*/false,
+                block_k);
+            const __m512 weight = _mm512_set1_ps(topk_weights[pair]);
+            acc0 = _mm512_add_ps(acc0, round_bf16(_mm512_mul_ps(
+                                           load_bf16x16(expert_out), weight)));
+            acc1 = _mm512_add_ps(
+                acc1, round_bf16(_mm512_mul_ps(load_bf16x16(expert_out + 16),
+                                               weight)));
+          }
+          store_bf16x16(out + t * hidden + ob * BLOCK_N, acc0);
+          store_bf16x16(out + t * hidden + ob * BLOCK_N + 16, acc1);
+        }
+      });
+}
+
 }  // namespace
 
 // x: [T, H]. router_weight, shared_gate_up ([2I, H]) and shared_down ([H, I])
@@ -160,11 +248,24 @@ at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
                topk_weights.data_ptr<float>(), topk_ids.data_ptr<int32_t>());
 
   at::Tensor out = at::empty_like(x);
-  at::Tensor hidden_states = x;
-  fused_experts_cpu(out, hidden_states, w13, w2, topk_weights, topk_ids,
-                    kFp8W8A16, w13_scale, w2_scale, std::nullopt, std::nullopt,
-                    std::nullopt, block_size, std::nullopt, std::nullopt,
-                    std::nullopt, std::nullopt, /*is_vnni=*/true, kSiluAndMul);
+  const int64_t expert_inter = w2.size(2);
+  if (tokens <= kMaxSmallBatchTokens && block_size.size() == 2 &&
+      block_size[0] % block_size_n() == 0 &&
+      expert_inter % block_size_n() == 0 && hidden % block_size_n() == 0) {
+    routed_experts_small(
+        x.data_ptr<at::BFloat16>(), w13.data_ptr<at::Float8_e4m3fn>(),
+        w2.data_ptr<at::Float8_e4m3fn>(), w13_scale.data_ptr<float>(),
+        w2_scale.data_ptr<float>(), topk_weights.data_ptr<float>(),
+        topk_ids.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(), tokens,
+        top_k, hidden, expert_inter, block_size[0], block_size[1]);
+  } else {
+    at::Tensor hidden_states = x;
+    fused_experts_cpu(out, hidden_states, w13, w2, topk_weights, topk_ids,
+                      kFp8W8A16, w13_scale, w2_scale, std::nullopt,
+                      std::nullopt, std::nullopt, block_size, std::nullopt,
+                      std::nullopt, std::nullopt, std::nullopt,
+                      /*is_vnni=*/true, kSiluAndMul);
+  }
   if (!has_shared) {
     return out;
   }

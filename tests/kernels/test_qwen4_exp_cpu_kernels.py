@@ -1290,7 +1290,7 @@ def test_gdn_decode_cpu_matches_shared_path(spec: bool, gate: str) -> None:
     not hasattr(torch.ops._C, "qwen_moe_cpu") or not torch.cpu._is_amx_tile_supported(),
     reason="Qwen MoE CPU op needs an AMX build and host",
 )
-@pytest.mark.parametrize("num_tokens", [1, 5, 40])
+@pytest.mark.parametrize("num_tokens", [1, 4, 5, 40])
 def test_qwen_moe_cpu_matches_composed_block(num_tokens: int) -> None:
     """The one-op MoE block must match router top-k softmax, the block-FP8
     routed experts and the sigmoid-gated shared expert run separately."""
