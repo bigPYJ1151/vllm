@@ -13,6 +13,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -137,8 +138,9 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     """Qwen3Next MoE block exposing `n_shared_experts` for Qwen4Exp.
 
-    With block-FP8 experts and a gated shared expert, the whole block runs as
-    one C++ op over projection weights packed once after loading.
+    With block-FP8 experts and an unquantized router and gated shared expert,
+    the whole block runs as one C++ op over projection weights packed once after
+    loading.
     """
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -151,6 +153,14 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             hasattr(torch.ops._C, "qwen_moe_cpu")
             and self.shared_expert is not None
             and getattr(config, "norm_topk_prob", True)
+            and getattr(
+                self.experts.routed_experts.quant_method, "moe_block_shape", None
+            )
+            is not None
+            and all(
+                isinstance(proj.quant_method, UnquantizedLinearMethod)
+                for proj in self._fused_projections()
+            )
         )
         if self._fusable:
             # The fused op packs these projections itself after loading.
@@ -169,13 +179,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     def process_weights_after_loading(self) -> None:
         routed = self.experts.routed_experts
         quant_config = routed.quant_method.moe_quant_config
-        block_shape = getattr(routed.quant_method, "moe_block_shape", None)
         if (
             not self._fusable
             or self._fused is not None
             or routed.w13_weight.dtype != torch.float8_e4m3fn
             or quant_config is None
-            or block_shape is None
         ):
             return
         gate, gate_up, down, shared_gate = self._fused_projections()
@@ -185,7 +193,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             "w2": routed.w2_weight.data,
             "w13_scale": quant_config.w1_scale,
             "w2_scale": quant_config.w2_scale,
-            "block_shape": list(block_shape),
+            "block_shape": list(routed.quant_method.moe_block_shape),
             "shared_gate_up": torch.ops._C.convert_weight_packed(gate_up.weight),
             "shared_down": torch.ops._C.convert_weight_packed(down.weight),
             "shared_gate": shared_gate.weight.data.view(-1).contiguous(),
