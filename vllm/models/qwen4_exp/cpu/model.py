@@ -12,7 +12,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -135,12 +135,89 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 
 
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
-    """Qwen3Next MoE block exposing `n_shared_experts` for Qwen4Exp."""
+    """Qwen3Next MoE block exposing `n_shared_experts` for Qwen4Exp.
+
+    With block-FP8 experts and a gated shared expert, the whole block runs as
+    one C++ op over projection weights packed once after loading.
+    """
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+        self.top_k = config.num_experts_per_tok
+        self._fused: dict[str, torch.Tensor | list[int]] | None = None
+        self._fusable = (
+            hasattr(torch.ops._C, "qwen_moe_cpu")
+            and self.shared_expert is not None
+            and getattr(config, "norm_topk_prob", True)
+        )
+        if self._fusable:
+            # The fused op packs these projections itself after loading.
+            for proj in self._fused_projections():
+                proj._cpu_skip_gemm_dispatch = True
+
+    def _fused_projections(self) -> tuple[nn.Module, ...]:
+        assert self.shared_expert is not None
+        return (
+            self.gate,
+            self.shared_expert.gate_up_proj,
+            self.shared_expert.down_proj,
+            self.shared_expert_gate,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        routed = self.experts.routed_experts
+        quant_config = routed.quant_method.moe_quant_config
+        block_shape = getattr(routed.quant_method, "moe_block_shape", None)
+        if (
+            not self._fusable
+            or self._fused is not None
+            or routed.w13_weight.dtype != torch.float8_e4m3fn
+            or quant_config is None
+            or block_shape is None
+        ):
+            return
+        gate, gate_up, down, shared_gate = self._fused_projections()
+        self._fused = {
+            "router": torch.ops._C.convert_weight_packed(gate.weight),
+            "w13": routed.w13_weight.data,
+            "w2": routed.w2_weight.data,
+            "w13_scale": quant_config.w1_scale,
+            "w2_scale": quant_config.w2_scale,
+            "block_shape": list(block_shape),
+            "shared_gate_up": torch.ops._C.convert_weight_packed(gate_up.weight),
+            "shared_down": torch.ops._C.convert_weight_packed(down.weight),
+            "shared_gate": shared_gate.weight.data.view(-1).contiguous(),
+        }
+        # The fused op reads only the copies above.
+        for proj in (gate, gate_up, down, shared_gate):
+            proj.weight = nn.Parameter(
+                torch.empty(0, dtype=proj.weight.dtype), requires_grad=False
+            )
+
+    def forward(
+        self, hidden_states: torch.Tensor, already_sequence_parallel: bool = False
+    ) -> torch.Tensor:
+        if self._fused is None:
+            return super().forward(hidden_states, already_sequence_parallel)
+        fused = self._fused
+        output = torch.ops._C.qwen_moe_cpu(
+            hidden_states,
+            fused["router"],
+            fused["w13"],
+            fused["w2"],
+            fused["w13_scale"],
+            fused["w2_scale"],
+            fused["block_shape"],
+            self.top_k,
+            fused["shared_gate_up"],
+            fused["shared_down"],
+            fused["shared_gate"],
+        )
+        if self.tp_size > 1:
+            output = tensor_model_parallel_all_reduce(output)
+        return output
 
 
 class Qwen4ExpDecoderLayer(nn.Module):

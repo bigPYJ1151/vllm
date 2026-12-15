@@ -226,6 +226,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
 
+at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
+                        at::Tensor& w13, at::Tensor& w2,
+                        const at::Tensor& w13_scale, const at::Tensor& w2_scale,
+                        std::vector<int64_t> block_size, int64_t top_k,
+                        const std::optional<at::Tensor>& shared_gate_up,
+                        const std::optional<at::Tensor>& shared_down,
+                        const std::optional<at::Tensor>& shared_gate);
+
 void gdn_decode_cpu(const at::Tensor& mixed_qkvz, const at::Tensor& ba,
                     const at::Tensor& conv_states,
                     const at::Tensor& conv_weight,
@@ -966,6 +974,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "float eps, bool sigmoid_gate, int num_k_heads, int head_k_dim, "
       "Tensor(c!) out) -> ()");
   ops.impl("gdn_decode_cpu", torch::kCPU, &gdn_decode_cpu);
+
+  ops.def(
+      "qwen_moe_cpu(Tensor x, Tensor router_weight, Tensor w13, Tensor w2, "
+      "Tensor w13_scale, Tensor w2_scale, int[] block_size, int top_k, "
+      "Tensor? shared_gate_up, Tensor? shared_down, Tensor? shared_gate) "
+      "-> Tensor");
+  ops.impl("qwen_moe_cpu", torch::kCPU, &qwen_moe_cpu);
 
   ops.def(
       "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "

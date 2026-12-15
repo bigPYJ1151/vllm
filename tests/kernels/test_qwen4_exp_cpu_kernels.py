@@ -1284,3 +1284,67 @@ def test_gdn_decode_cpu_matches_shared_path(spec: bool, gate: str) -> None:
     torch.testing.assert_close(out, expected)
     torch.testing.assert_close(conv_state, ref_conv, rtol=0, atol=0)
     torch.testing.assert_close(ssm_state, ref_ssm, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "qwen_moe_cpu") or not torch.cpu._is_amx_tile_supported(),
+    reason="Qwen MoE CPU op needs an AMX build and host",
+)
+@pytest.mark.parametrize("num_tokens", [1, 5, 40])
+def test_qwen_moe_cpu_matches_composed_block(num_tokens: int) -> None:
+    """The one-op MoE block must match router top-k softmax, the block-FP8
+    routed experts and the sigmoid-gated shared expert run separately."""
+    from tests.kernels.moe.test_cpu_quant_fused_moe import (
+        BLOCK_SIZE,
+        _make_fp8_moe_weights,
+        _prepack_experts,
+    )
+
+    hidden, inter, shared_inter, experts, top_k = 256, 256, 128, 16, 4
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+    router = torch.randn(experts, hidden, dtype=torch.bfloat16) / 16
+    w1, w2, w1_s, w2_s = _make_fp8_moe_weights(experts, inter, hidden, BLOCK_SIZE)
+    pw1, pw2 = _prepack_experts(w1), _prepack_experts(w2)
+    gate_up = torch.randn(2 * shared_inter, hidden, dtype=torch.bfloat16) / 16
+    down = torch.randn(hidden, shared_inter, dtype=torch.bfloat16) / 16
+    shared_gate = torch.randn(1, hidden, dtype=torch.bfloat16) / 16
+
+    logits = F.linear(x, router)
+    topk_logits, topk_ids = torch.topk(logits, top_k, dim=-1)
+    topk_weights = torch.softmax(topk_logits, dim=-1).float()
+    routed = torch.empty_like(x)
+    cpu_ops.fused_experts_cpu(
+        routed,
+        x.clone(),
+        pw1,
+        pw2,
+        topk_weights,
+        topk_ids.to(torch.int32),
+        cpu_ops.CPUQuantMethod.FP8_W8A16,
+        w1_s,
+        w2_s,
+        None,
+        None,
+        BLOCK_SIZE,
+        is_vnni=True,
+    )
+    g, u = F.linear(x, gate_up).float().chunk(2, dim=-1)
+    act = (F.silu(g) * u).bfloat16()
+    shared = torch.sigmoid(F.linear(x, shared_gate)) * F.linear(act, down)
+    expected = routed + shared
+
+    out = torch.ops._C.qwen_moe_cpu(
+        x,
+        torch.ops._C.convert_weight_packed(router),
+        pw1,
+        pw2,
+        w1_s,
+        w2_s,
+        BLOCK_SIZE,
+        top_k,
+        torch.ops._C.convert_weight_packed(gate_up),
+        torch.ops._C.convert_weight_packed(down),
+        shared_gate.view(-1),
+    )
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
