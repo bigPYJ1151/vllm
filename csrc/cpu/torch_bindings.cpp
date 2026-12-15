@@ -226,6 +226,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
 
+void gdn_decode_cpu(const at::Tensor& mixed_qkvz, const at::Tensor& ba,
+                    const at::Tensor& conv_states,
+                    const at::Tensor& conv_weight,
+                    const std::optional<at::Tensor>& conv_bias,
+                    const at::Tensor& A_log, const at::Tensor& dt_bias,
+                    at::Tensor& ssm_state, const at::Tensor& state_indices,
+                    const std::optional<at::Tensor>& num_accepted_tokens,
+                    const at::Tensor& cu_seqlens, const at::Tensor& norm_weight,
+                    double eps, bool sigmoid_gate, int64_t num_k_heads,
+                    int64_t head_k_dim, at::Tensor& out);
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_compress_groups_cpu(
     const at::Tensor& raw_keys, const std::optional<at::Tensor>& raw_positions,
     const at::Tensor& compressor_state_cache,
@@ -946,6 +957,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "(Tensor, Tensor, Tensor)");
   ops.impl("hc_gated_residual_mix_cpu", torch::kCPU,
            &hc_gated_residual_mix_cpu);
+
+  ops.def(
+      "gdn_decode_cpu(Tensor mixed_qkvz, Tensor ba, Tensor(a!) conv_states, "
+      "Tensor conv_weight, Tensor? conv_bias, Tensor A_log, Tensor dt_bias, "
+      "Tensor(b!) ssm_state, Tensor state_indices, "
+      "Tensor? num_accepted_tokens, Tensor cu_seqlens, Tensor norm_weight, "
+      "float eps, bool sigmoid_gate, int num_k_heads, int head_k_dim, "
+      "Tensor(c!) out) -> ()");
+  ops.impl("gdn_decode_cpu", torch::kCPU, &gdn_decode_cpu);
 
   ops.def(
       "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "
