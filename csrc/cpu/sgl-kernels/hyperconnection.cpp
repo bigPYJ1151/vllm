@@ -3,10 +3,11 @@
 // One call replaces the HC glue around a decoder block: combine the pending
 // block output into the multi-stream state, grouped GemmaRMSNorm, the merged
 // low-rank down (+ injection) projection, SiLU, the up projection and the
-// sigmoid-gated mean over the streams. Single-row (decode) calls run both
-// projections as VNNI BF16 GEMVs that stream the weights once; larger
-// batches use the prepacked oneDNN GEMMs. Intermediate roundings to BF16 match
-// the PyTorch reference in vllm/models/qwen4_exp/cpu/hyperconnection.py.
+// sigmoid-gated mean over the streams. Both projections read weights packed
+// once by convert_weight_packed: single-row (decode) calls run VNNI BF16 GEMVs,
+// larger batches AMX brgemm tiles. Narrow projections split K across threads.
+// Intermediate roundings to BF16 match the PyTorch reference in
+// vllm/models/qwen4_exp/cpu/hyperconnection.py.
 
 #include <algorithm>
 #include <cmath>
@@ -15,18 +16,15 @@
 #include <vector>
 
 #include "common.h"
+#include "gemm.h"
 #include "vec.h"
-
-// Defined in csrc/cpu/dnnl_kernels.cpp.
-void onednn_mm(at::Tensor& c, const at::Tensor& a,
-               const std::optional<at::Tensor>& bias,
-               const at::Tensor& handler_tensor);
 
 namespace {
 
-// Rows handled by the VNNI GEMV; from two rows on, the prepacked oneDNN GEMMs
-// are faster (Xeon 6972P, 32 threads).
+// Rows handled by the VNNI GEMV; larger batches use AMX brgemm tiles.
 constexpr int64_t kMaxGemvRows = 1;
+// Target tasks per thread when K is split, for load balance.
+constexpr int64_t kTasksPerThread = 4;
 
 inline __m512 load_bf16x16(const at::BFloat16* p) {
   __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -102,77 +100,153 @@ void combine_and_norm(const at::BFloat16* hidden,
   });
 }
 
-// out[m, n] = sum_k x[m, k] * w[n, k] for rows <= kMaxGemvRows, with w packed
-// as [N / 16][K / 2][16][2] so one dot-product instruction yields 16 outputs.
-// Narrow outputs (the down projection) have fewer 16-column blocks than
-// threads, so K is split into about four tasks per thread for load balance and
-// the FP32 partial sums are reduced after.
-void gemv_vnni(const at::BFloat16* x, const at::BFloat16* packed_weight,
-               at::BFloat16* out, int64_t rows, int64_t n, int64_t k) {
-  constexpr int64_t kTasksPerThread = 4;
-  constexpr int64_t kMinSplitPairs = 256;
-  const int64_t blocks = n / 16;
+// convert_weight_packed stores w[N, K] as 32-column blocks, each
+// [K / 2][block_n][2] with block_n = min(32, N - block start).
+inline const at::BFloat16* packed_block(const at::BFloat16* w, int64_t n,
+                                        int64_t k, int64_t block,
+                                        int64_t& block_n) {
+  const int64_t start = block * block_size_n();
+  block_n = std::min<int64_t>(block_size_n(), n - start);
+  return w + start * k;
+}
+
+// Splits of K that give about kTasksPerThread tasks per thread.
+inline int64_t num_k_splits(int64_t tasks, int64_t k, int64_t min_split_k) {
+  return std::min(at::divup(at::get_num_threads() * kTasksPerThread, tasks),
+                  std::max<int64_t>(1, k / min_split_k));
+}
+
+// FP32 scratch for split-K partial sums, kept per thread so repeated calls do
+// not allocate or zero-fill it again.
+float* scratch(int64_t size) {
+  thread_local std::vector<float> buffer;
+  if (static_cast<int64_t>(buffer.size()) < size) {
+    buffer.resize(size);
+  }
+  return buffer.data();
+}
+
+// Sum the FP32 partial results of each K split into out.
+void reduce_splits(const float* partial, at::BFloat16* out, int64_t rows,
+                   int64_t n, int64_t splits) {
+  at::parallel_for(0, rows * n / 16, 64, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin * 16; i < end * 16; i += 16) {
+      __m512 sum = _mm512_loadu_ps(partial + i);
+      for (int64_t split = 1; split < splits; ++split) {
+        sum =
+            _mm512_add_ps(sum, _mm512_loadu_ps(partial + split * rows * n + i));
+      }
+      store_bf16x16(out + i, sum);
+    }
+  });
+}
+
+// out[0, :] = x[0, :] @ w.T: one dot-product instruction per 16 outputs.
+void gemv(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
+          int64_t n, int64_t k) {
+  const int64_t blocks = at::divup(n, block_size_n());
   const int64_t pairs = k / 2;
-  const int64_t splits =
-      std::min(at::divup(at::get_num_threads() * kTasksPerThread, blocks),
-               std::max<int64_t>(1, pairs / kMinSplitPairs));
+  const int64_t splits = num_k_splits(blocks, pairs, 256);
   const int64_t split_pairs = at::divup(pairs, splits);
-  std::vector<float> partial(splits * rows * n);
+  float* partial = splits > 1 ? scratch(splits * n) : nullptr;
   at::parallel_for(0, blocks * splits, 0, [&](int64_t begin, int64_t end) {
-    __m512 acc[kMaxGemvRows];
     for (int64_t task = begin; task < end; ++task) {
       const int64_t block = task / splits;
       const int64_t split = task % splits;
-      for (int64_t m = 0; m < rows; ++m) {
-        acc[m] = _mm512_setzero_ps();
-      }
-      const at::BFloat16* w = packed_weight + block * k * 16;
+      int64_t block_n;
+      const at::BFloat16* wb = packed_block(w, n, k, block, block_n);
+      const bool full = block_n == block_size_n();
+      __m512 acc0 = _mm512_setzero_ps();
+      __m512 acc1 = _mm512_setzero_ps();
       const int64_t pair_end = std::min(pairs, (split + 1) * split_pairs);
       for (int64_t pair = split * split_pairs; pair < pair_end; ++pair) {
-        const __m512bh wv = (__m512bh)_mm512_loadu_si512(w + pair * 32);
-        for (int64_t m = 0; m < rows; ++m) {
-          int32_t xv;
-          std::memcpy(&xv, x + m * k + 2 * pair, sizeof(xv));
-          acc[m] =
-              _mm512_dpbf16_ps(acc[m], (__m512bh)_mm512_set1_epi32(xv), wv);
+        int32_t xv;
+        std::memcpy(&xv, x + 2 * pair, sizeof(xv));
+        const __m512bh xb = (__m512bh)_mm512_set1_epi32(xv);
+        const at::BFloat16* wp = wb + pair * block_n * 2;
+        acc0 = _mm512_dpbf16_ps(acc0, xb, (__m512bh)_mm512_loadu_si512(wp));
+        if (full) {
+          acc1 =
+              _mm512_dpbf16_ps(acc1, xb, (__m512bh)_mm512_loadu_si512(wp + 32));
         }
       }
-      for (int64_t m = 0; m < rows; ++m) {
+      const int64_t col = block * block_size_n();
+      for (int64_t half = 0; half < block_n / 16; ++half) {
+        const __m512 acc = half == 0 ? acc0 : acc1;
         if (splits == 1) {
-          store_bf16x16(out + m * n + block * 16, acc[m]);
+          store_bf16x16(out + col + half * 16, acc);
         } else {
-          _mm512_storeu_ps(&partial[(split * rows + m) * n + block * 16],
-                           acc[m]);
+          _mm512_storeu_ps(partial + split * n + col + half * 16, acc);
         }
       }
     }
   });
-  if (splits == 1) {
-    return;
-  }
-  for (int64_t m = 0; m < rows; ++m) {
-    for (int64_t c = 0; c < n; c += 16) {
-      __m512 sum = _mm512_loadu_ps(&partial[m * n + c]);
-      for (int64_t split = 1; split < splits; ++split) {
-        sum = _mm512_add_ps(
-            sum, _mm512_loadu_ps(&partial[(split * rows + m) * n + c]));
-      }
-      store_bf16x16(out + m * n + c, sum);
-    }
+  if (splits > 1) {
+    reduce_splits(partial, out, 1, n, splits);
   }
 }
 
-at::Tensor project(const at::Tensor& x, const at::Tensor& packed_weight,
-                   const at::Tensor& onednn_handler) {
-  const int64_t rows = x.size(0);
-  const int64_t n = packed_weight.size(0) * 16;
-  at::Tensor out = at::empty({rows, n}, x.options());
-  if (rows > kMaxGemvRows) {
-    onednn_mm(out, x, std::nullopt, onednn_handler);
-    return out;
+// out = x @ w.T with one AMX brgemm per (column block, K split, row block).
+// Row blocks are innermost so a thread reuses each weight block from cache.
+void gemm(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
+          int64_t rows, int64_t n, int64_t k) {
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t mb = at::divup(rows, BLOCK_M);
+  const int64_t nb = at::divup(n, BLOCK_N);
+  const int64_t splits = num_k_splits(mb * nb, k / TILE_K, 16);
+  const int64_t split_k = at::divup(k / TILE_K, splits) * TILE_K;
+  float* partial = splits > 1 ? scratch(splits * rows * n) : nullptr;
+  at::parallel_for(0, nb * splits * mb, 0, [&](int64_t begin, int64_t end) {
+    alignas(64) float tile[BLOCK_M * BLOCK_N];
+    for (int64_t task = begin; task < end; ++task) {
+      const int64_t m0 = task % mb * BLOCK_M;
+      const int64_t split = task / mb % splits;
+      const int64_t block = task / mb / splits;
+      const int64_t m_size = std::min(BLOCK_M, rows - m0);
+      const int64_t k0 = split * split_k;
+      const int64_t k_size = std::min(split_k, k - k0);
+      if (k_size <= 0) {
+        continue;
+      }
+      int64_t block_n;
+      const at::BFloat16* wb = packed_block(w, n, k, block, block_n);
+      at::native::cpublas::brgemm(m_size, block_n, k_size, k, block_n, BLOCK_N,
+                                  /*add_C=*/false, x + m0 * k + k0,
+                                  wb + k0 * block_n, tile);
+      const int64_t n0 = block * BLOCK_N;
+      for (int64_t m = 0; m < m_size; ++m) {
+        for (int64_t c = 0; c < block_n; c += 16) {
+          const __m512 v = _mm512_loadu_ps(tile + m * BLOCK_N + c);
+          const int64_t offset = (m0 + m) * n + n0 + c;
+          if (splits == 1) {
+            store_bf16x16(out + offset, v);
+          } else {
+            _mm512_storeu_ps(partial + split * rows * n + offset, v);
+          }
+        }
+      }
+    }
+    at::native::cpublas::brgemm_release();
+  });
+  if (splits > 1) {
+    reduce_splits(partial, out, rows, n, splits);
   }
-  gemv_vnni(x.data_ptr<at::BFloat16>(), packed_weight.data_ptr<at::BFloat16>(),
-            out.data_ptr<at::BFloat16>(), rows, n, x.size(1));
+}
+
+at::Tensor project(const at::Tensor& x, const at::Tensor& packed_weight) {
+  const int64_t rows = x.size(0);
+  const int64_t n = packed_weight.size(0);
+  const int64_t k = packed_weight.size(1);
+  at::Tensor out = at::empty({rows, n}, x.options());
+  const auto* x_ptr = x.data_ptr<at::BFloat16>();
+  const auto* w_ptr = packed_weight.data_ptr<at::BFloat16>();
+  auto* out_ptr = out.data_ptr<at::BFloat16>();
+  if (rows <= kMaxGemvRows) {
+    gemv(x_ptr, w_ptr, out_ptr, n, k);
+  } else {
+    gemm(x_ptr, w_ptr, out_ptr, rows, n, k);
+  }
   return out;
 }
 
@@ -182,15 +256,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& hidden, const std::optional<at::Tensor>& block_output,
     const std::optional<at::Tensor>& injection, const at::Tensor& norm_weight,
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
-    const at::Tensor& down_onednn_handler, const at::Tensor& up_onednn_handler,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection) {
   CHECK_INPUT(hidden);
   CHECK_INPUT(norm_weight);
   CHECK_INPUT(packed_down_weight);
   CHECK_INPUT(packed_up_weight);
   CHECK_DIM(2, hidden);
-  CHECK_DIM(4, packed_down_weight);
-  CHECK_DIM(4, packed_up_weight);
+  CHECK_DIM(2, packed_down_weight);
+  CHECK_DIM(2, packed_up_weight);
   TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
   const int64_t rows = hidden.size(0);
   const int64_t width = hidden.size(1);
@@ -200,13 +273,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
   TORCH_CHECK(
       norm_weight.numel() == width || norm_weight.numel() == hidden_size,
       "norm_weight must cover one stream or all streams");
-  const int64_t down_rows = packed_down_weight.size(0) * 16;
-  CHECK_EQ(packed_down_weight.size(1) * 2, width);
-  CHECK_EQ(packed_up_weight.size(0) * 16, width);
-  CHECK_EQ(packed_up_weight.size(1) * 2, lowrank);
   TORCH_CHECK(lowrank % 16 == 0, "lowrank must be a multiple of 16");
-  TORCH_CHECK(down_rows >= lowrank + num_injection,
-              "down projection too narrow");
+  const int64_t down_size = packed_down_weight.size(0);
+  CHECK_EQ(packed_down_weight.size(1), width);
+  CHECK_EQ(packed_up_weight.size(0), width);
+  CHECK_EQ(packed_up_weight.size(1), lowrank);
+  TORCH_CHECK(down_size % 16 == 0 && down_size >= lowrank + num_injection,
+              "down projection must be 16-aligned and cover its outputs");
 
   const at::BFloat16* block_ptr = nullptr;
   if (block_output.has_value()) {
@@ -238,8 +311,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
       normed.data_ptr<at::BFloat16>(), rows, hc_count, hidden_size,
       static_cast<float>(eps));
 
-  const at::Tensor down =
-      project(normed, packed_down_weight, down_onednn_handler);
+  const at::Tensor down = project(normed, packed_down_weight);
   at::Tensor activated = at::empty({rows, lowrank}, options);
   {
     const at::BFloat16* down_ptr = down.data_ptr<at::BFloat16>();
@@ -250,13 +322,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
       for (int64_t task = begin; task < end; ++task) {
         const int64_t m = task / chunks;
         const int64_t r = (task % chunks) * 16;
-        const fVec x = load_fvec(down_ptr + m * down_rows + r) * inv_count;
+        const fVec x = load_fvec(down_ptr + m * down_size + r) * inv_count;
         store_fvec(act_ptr + m * lowrank + r, x * sigmoid(x));
       }
     });
   }
-  const at::Tensor gate =
-      project(activated, packed_up_weight, up_onednn_handler);
+  const at::Tensor gate = project(activated, packed_up_weight);
 
   at::Tensor block_input = at::empty({rows, hidden_size}, options);
   {

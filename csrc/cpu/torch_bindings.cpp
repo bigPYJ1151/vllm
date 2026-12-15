@@ -224,7 +224,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& hidden, const std::optional<at::Tensor>& block_output,
     const std::optional<at::Tensor>& injection, const at::Tensor& norm_weight,
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
-    const at::Tensor& down_onednn_handler, const at::Tensor& up_onednn_handler,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_compress_groups_cpu(
@@ -942,9 +941,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def(
       "hc_gated_residual_mix_cpu(Tensor hidden, Tensor? block_output, "
       "Tensor? injection, Tensor norm_weight, Tensor packed_down_weight, "
-      "Tensor packed_up_weight, Tensor down_onednn_handler, "
-      "Tensor up_onednn_handler, "
-      "int hc_count, int lowrank, float eps, int num_injection) -> "
+      "Tensor packed_up_weight, int hc_count, int lowrank, float eps, "
+      "int num_injection) -> "
       "(Tensor, Tensor, Tensor)");
   ops.impl("hc_gated_residual_mix_cpu", torch::kCPU,
            &hc_gated_residual_mix_cpu);

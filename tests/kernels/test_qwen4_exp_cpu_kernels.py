@@ -99,6 +99,8 @@ def _ref_combine_and_mix(
 def _make_gated_residual(
     per_branch_norm: bool, use_combine: bool, fused: bool
 ) -> GatedResidual:
+    """Same weights for every call with the same flags; fused modules pack
+    their projections for the C++ kernel and free the plain weights."""
     hc, hs, lowrank = 4, 256, 32
     cfg = HyperConnectionConfig(
         hidden_size=hs,
@@ -109,11 +111,11 @@ def _make_gated_residual(
         params_dtype=torch.bfloat16,
     )
     gr = GatedResidual(cfg, use_combine=use_combine)
+    generator = torch.Generator().manual_seed(0)
     with torch.no_grad():
-        gr.hc_norm.weight.copy_(torch.randn_like(gr.hc_norm.weight))
         for p in gr.parameters():
-            if p is not gr.hc_norm.weight:
-                p.normal_(0.0, 0.02)
+            std = 1.0 if p is gr.hc_norm.weight else 0.02
+            p.copy_(torch.randn(p.shape, generator=generator) * std)
     for mod in gr.modules():
         qm = getattr(mod, "quant_method", None)
         if qm is not None:
@@ -147,10 +149,11 @@ def test_gated_residual_eager_and_compiled_parity(
     per_branch_norm: bool,
 ) -> None:
     """The fused CPU kernel (decode-sized batches on the VNNI GEMV path, larger
-    ones on ATen GEMMs) and the Inductor-compiled PyTorch path must both match
-    the reference HC combine + mix."""
+    ones on AMX brgemm tiles) and the Inductor-compiled PyTorch path must both
+    match the reference HC combine + mix."""
     del dist_init
     torch.manual_seed(3)
+    plain = _make_gated_residual(per_branch_norm, use_combine=True, fused=False)
     gr = _make_gated_residual(per_branch_norm, use_combine=True, fused=fused)
     hc, hs = gr.hc_count, gr.hidden_size
 
@@ -158,7 +161,7 @@ def test_gated_residual_eager_and_compiled_parity(
     block_out = torch.randn(num_tokens, hs, dtype=torch.bfloat16)
     inj = None if unit_injection else torch.randn(num_tokens, hc, dtype=torch.bfloat16)
 
-    ref_out = _ref_combine_and_mix(gr, residual, block_out, inj)
+    ref_out = _ref_combine_and_mix(plain, residual, block_out, inj)
     eager_out = gr.combine_and_mix(residual, block_out, inj)
     compiled_out = torch.compile(gr.combine_and_mix)(residual, block_out, inj)
 
@@ -177,9 +180,8 @@ def test_fused_gated_residual_mix_matches_torch(dist_init: None, use_combine: bo
     input state and only produces the next block input."""
     del dist_init
     torch.manual_seed(5)
-    fused = _make_gated_residual(True, use_combine=use_combine, fused=True)
     plain = _make_gated_residual(True, use_combine=use_combine, fused=False)
-    plain.load_state_dict(fused.state_dict())
+    fused = _make_gated_residual(True, use_combine=use_combine, fused=True)
     hidden = torch.randn(3, fused.hc_count * fused.hidden_size, dtype=torch.bfloat16)
 
     out_hidden, block_input, injection = fused.mix(hidden)

@@ -39,12 +39,6 @@ from ..common.hyperconnection import (
 )
 
 
-def _pack_vnni16(weight: torch.Tensor) -> torch.Tensor:
-    """[N, K] -> [N / 16, K / 2, 16, 2] for 16-output BF16 dot products."""
-    n, k = weight.shape
-    return weight.view(n // 16, 16, k // 2, 2).permute(0, 2, 1, 3).contiguous()
-
-
 # ---------------------------------------------------------------------------
 # Gated-residual variant
 # ---------------------------------------------------------------------------
@@ -124,8 +118,8 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
-        # The fused CPU kernel reads the plain projection weights plus VNNI
-        # copies built after loading, so skip the generic CPU GEMM packing.
+        # The fused CPU kernel packs the projection weights itself after
+        # loading, so skip the generic CPU GEMM packing.
         self._down_proj._cpu_skip_gemm_dispatch = True
         self.input_mix_weight_up._cpu_skip_gemm_dispatch = True
         self._packed_down_weight: torch.Tensor | None = None
@@ -146,15 +140,17 @@ class GatedResidual(nn.Module):
             or down_weight.is_meta
             or down_weight.shape[0] % 16
             or up_weight.shape[0] % 16
-            or self.hc_lowrank % 16
+            or self.hc_lowrank % 32
             or self.hidden_size % 16
         ):
             return
-        self._packed_down_weight = _pack_vnni16(down_weight.data)
-        self._packed_up_weight = _pack_vnni16(up_weight.data)
-        # Batches above the GEMV size (prefill) use prepacked oneDNN GEMMs.
-        self._down_handler = ops.create_onednn_mm(down_weight.data.t(), 32)
-        self._up_handler = ops.create_onednn_mm(up_weight.data.t(), 32)
+        self._packed_down_weight = torch.ops._C.convert_weight_packed(down_weight)
+        self._packed_up_weight = torch.ops._C.convert_weight_packed(up_weight)
+        # The fused op reads only the packed copies.
+        for proj in (self._down_proj, self.input_mix_weight_up):
+            proj.weight = nn.Parameter(
+                torch.empty(0, dtype=down_weight.dtype), requires_grad=False
+            )
 
     def _fused_mix(
         self,
@@ -171,8 +167,6 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self._packed_down_weight,
             self._packed_up_weight,
-            self._down_handler,
-            self._up_handler,
             self.hc_count,
             self.hc_lowrank,
             self.config.rms_norm_eps,
