@@ -234,29 +234,6 @@ at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
                         const std::optional<at::Tensor>& shared_down,
                         const std::optional<at::Tensor>& shared_gate);
 
-void qsa_forward_cpu(
-    const at::Tensor& index_qk, const at::Tensor& positions,
-    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
-    at::Tensor& output, int64_t num_tokens, int64_t num_index_heads,
-    const at::Tensor& q_norm_weight, const at::Tensor& k_norm_weight,
-    double norm_eps, const at::Tensor& cos_sin_cache, int64_t rotary_dim,
-    std::vector<int64_t> mrope_section, bool mrope_interleaved,
-    at::Tensor& raw_key_cache,
-    const std::optional<at::Tensor>& rope_position_cache,
-    const at::Tensor& raw_block_table, const at::Tensor& raw_token_to_req,
-    const at::Tensor& raw_query_start_loc,
-    const at::Tensor& raw_logical_positions, const at::Tensor& raw_slot_mapping,
-    at::Tensor& comp_key_cache, const at::Tensor& comp_slot_mapping,
-    at::Tensor& comp_block_table, const at::Tensor& comp_token_to_req,
-    const at::Tensor& comp_logical_positions, at::Tensor& comp_seq_lens,
-    at::Tensor& comp_visible_blocks, int64_t compress_ratio, int64_t token_topk,
-    at::Tensor& kv_cache, const at::Tensor& slot_mapping,
-    const at::Tensor& query_start_loc, const at::Tensor& seq_lens,
-    const at::Tensor& block_table,
-    const std::optional<at::Tensor>& scheduler_metadata, int64_t max_seq_len,
-    double scale, const std::string& kv_cache_dtype,
-    at::Tensor& block_indices_buffer);
-
 void gdn_forward_cpu(
     const at::Tensor& mixed_qkvz, const at::Tensor& ba, at::Tensor& conv_cache,
     const at::Tensor& conv_weight, const at::Tensor& conv_weight_unpacked,
@@ -1013,25 +990,6 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? checkpoint_offsets, Tensor? checkpoint_slots, Tensor(c!) out) "
       "-> ()");
   ops.impl("gdn_forward_cpu", torch::kCPU, &gdn_forward_cpu);
-
-  ops.def(
-      "qsa_forward_cpu(Tensor index_qk, Tensor positions, Tensor query, "
-      "Tensor key, Tensor value, Tensor(a!) output, int num_tokens, "
-      "int num_index_heads, Tensor q_norm_weight, Tensor k_norm_weight, "
-      "float norm_eps, Tensor cos_sin_cache, int rotary_dim, "
-      "int[] mrope_section, bool mrope_interleaved, Tensor(b!) raw_key_cache, "
-      "Tensor(c!)? rope_position_cache, Tensor raw_block_table, "
-      "Tensor raw_token_to_req, Tensor raw_query_start_loc, "
-      "Tensor raw_logical_positions, Tensor raw_slot_mapping, "
-      "Tensor(d!) comp_key_cache, Tensor comp_slot_mapping, "
-      "Tensor comp_block_table, Tensor comp_token_to_req, "
-      "Tensor comp_logical_positions, Tensor comp_seq_lens, "
-      "Tensor comp_visible_blocks, int compress_ratio, int token_topk, "
-      "Tensor(e!) kv_cache, Tensor slot_mapping, Tensor query_start_loc, "
-      "Tensor seq_lens, Tensor block_table, Tensor? scheduler_metadata, "
-      "int max_seq_len, float scale, str kv_cache_dtype, "
-      "Tensor(f!) block_indices_buffer) -> ()");
-  ops.impl("qsa_forward_cpu", torch::kCPU, &qsa_forward_cpu);
 
   ops.def(
       "qwen_moe_cpu(Tensor x, Tensor router_weight, Tensor w13, Tensor w2, "
