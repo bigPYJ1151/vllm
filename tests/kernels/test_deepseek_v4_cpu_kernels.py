@@ -1080,7 +1080,7 @@ def test_inverse_gptj_rope_o_proj_cpu_kernel_matches_eager(
 
 
 # ---------------------------------------------------------------------------
-# fp8_paged_mqa_logits_cpu (paged_mqa_logits.cpp): sparse indexer's
+# paged_mqa_logits_cpu (paged_mqa_logits.cpp): sparse indexer's
 # decode-path MQA-logits kernel
 # ---------------------------------------------------------------------------
 
@@ -1175,7 +1175,7 @@ def _paged_mqa_logits_page_layout(
 
 
 @pytest.mark.parametrize("block_size", [64, 256])
-def test_fp8_paged_mqa_logits_cpu_matches_eager(block_size: int):
+def test_paged_mqa_logits_cpu_matches_eager(block_size: int):
     num_heads = 4
     seq_lens = [1, block_size + 7, 3 * block_size]
     n_pages, buf_width = _paged_mqa_logits_page_layout(block_size, seq_lens)
@@ -1196,7 +1196,7 @@ def test_fp8_paged_mqa_logits_cpu_matches_eager(block_size: int):
         )
 
 
-def test_fp8_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
+def test_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
     """The paged K-cache in production is a per-layer view into a shared
     multi-layer allocation, so its page stride generally exceeds the page
     byte width -- check the kernel reads a padded/strided buffer identically
@@ -1596,6 +1596,8 @@ def test_topk_transform_page_mode_selects_top_512_of_long_rows():
     seq_lens = torch.tensor([seq_len], dtype=torch.int32)
     page_table = torch.arange(16, dtype=torch.int32).unsqueeze(0)
     out_page = torch.empty((1, 512), dtype=torch.int32)
-    torch.ops._C.topk_transform_512_cpu(scores, seq_lens, page_table, out_page, 64, None)
+    torch.ops._C.topk_transform_512_cpu(
+        scores, seq_lens, page_table, out_page, 64, None
+    )
     expected = torch.topk(scores[0], 512).indices
     assert sorted(out_page[0].tolist()) == sorted(expected.tolist())
