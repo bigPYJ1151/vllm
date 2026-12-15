@@ -27,12 +27,9 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
             "Qwen4Exp CPU support requires the AMX QSA kernels, which this vLLM "
             "build does not include."
         )
-    if (
-        vllm_config.model_config.hf_text_config.ple_layer_ids
-        and vllm_config.parallel_config.pipeline_parallel_size > 1
-    ):
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(
-            "Qwen4Exp CPU N-gram PLE embedding requires pipeline_parallel_size=1."
+            "Qwen4Exp CPU support does not support pipeline parallelism."
         )
     spec_config = vllm_config.speculative_config
     if spec_config is not None:
