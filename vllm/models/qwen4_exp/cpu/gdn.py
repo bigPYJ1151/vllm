@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Gated DeltaNet layer for the Qwen4Exp CPU model.
 
-Pure decode and uniform speculative-verify steps run the whole layer core
-(conv update, gated delta rule and gated RMSNorm) as one C++ op; other steps
-fall back to the shared CPU GDN path.
+Every step runs the layer core (conv, gated delta rule and gated RMSNorm) as
+one C++ op; this module only maps the step's metadata onto the op's
+speculative, decode and prefill token groups, following the shared CPU path in
+vllm/model_executor/layers/mamba/ops/cpu/gdn_attention.py.
 """
 
 import torch
@@ -13,24 +14,16 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
-    cpu_gdn_attention_core,
-)
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
 class Qwen4ExpCPUGatedDeltaNet(QwenGatedDeltaNetAttention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        assert not self.gqa_interleaved_layout
-        self._use_decode_op = (
-            hasattr(torch.ops._C, "gdn_decode_cpu")
-            and not is_conv_state_dim_first()
-            and self.activation == "silu"
-            and self.norm.activation in ("silu", "sigmoid")
-        )
+        assert not self.gqa_interleaved_layout and self.activation == "silu"
+        assert self.norm.activation in ("silu", "sigmoid")
 
     def forward_cpu(self, hidden_states: torch.Tensor) -> torch.Tensor:
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -43,43 +36,6 @@ class Qwen4ExpCPUGatedDeltaNet(QwenGatedDeltaNetAttention):
         output, _ = self.out_proj(core_attn_out)
         return output
 
-    def _decode_args(
-        self, metadata: GDNAttentionMetadata, num_tokens: int
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None:
-        """State indices, accepted-token counts and query offsets when the step
-        is pure decode or uniform speculative verify; None otherwise."""
-        if metadata.num_prefills or num_tokens != metadata.num_actual_tokens:
-            return None
-        state_len = self.kv_cache[0].size(1)
-        width = self.conv1d.weight.size(-1)
-        if metadata.spec_sequence_masks is None:
-            if metadata.num_decodes != num_tokens or state_len != width - 1:
-                return None
-            assert metadata.non_spec_state_indices_tensor is not None
-            assert metadata.non_spec_query_start_loc is not None
-            return (
-                metadata.non_spec_state_indices_tensor[:num_tokens],
-                None,
-                metadata.non_spec_query_start_loc[: num_tokens + 1],
-            )
-        rows = metadata.num_spec_decodes
-        query_len = metadata.uniform_spec_sequence_length
-        if (
-            metadata.num_decodes
-            or query_len is None
-            or query_len != state_len - (width - 2)
-            or rows * query_len != num_tokens
-        ):
-            return None
-        assert metadata.spec_state_indices_tensor is not None
-        assert metadata.num_accepted_tokens is not None
-        assert metadata.spec_query_start_loc is not None
-        return (
-            metadata.spec_state_indices_tensor[:rows].to(torch.int32),
-            metadata.num_accepted_tokens[:rows].to(torch.int32),
-            metadata.spec_query_start_loc[: rows + 1].to(torch.int32),
-        )
-
     def _core(
         self, mixed_qkvz: torch.Tensor, ba: torch.Tensor, output: torch.Tensor
     ) -> None:
@@ -90,47 +46,103 @@ class Qwen4ExpCPUGatedDeltaNet(QwenGatedDeltaNetAttention):
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.prefix]
         assert isinstance(metadata, GDNAttentionMetadata)
-        decode_args = (
-            self._decode_args(metadata, mixed_qkvz.size(0))
-            if self._use_decode_op
-            else None
-        )
-        if decode_args is None:
-            self._core_fallback(mixed_qkvz, ba, output)
-            return
-        state_indices, num_accepted_tokens, query_start_loc = decode_args
-        torch.ops._C.gdn_decode_cpu(
-            mixed_qkvz,
-            ba,
-            self.kv_cache[0],
-            self.conv1d.weight,
-            self.conv1d.bias,
-            self.A_log,
-            self.dt_bias,
-            self.kv_cache[1],
-            state_indices,
-            num_accepted_tokens,
-            query_start_loc,
-            self.norm.weight,
-            self.norm.eps,
-            self.norm.activation == "sigmoid",
-            self.num_k_heads // self.tp_size,
-            self.head_k_dim,
-            output,
-        )
+        gdn_forward(self, metadata, mixed_qkvz, ba, output)
 
-    def _core_fallback(
-        self, mixed_qkvz: torch.Tensor, ba: torch.Tensor, output: torch.Tensor
-    ) -> None:
-        qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
-        mixed_qkv, z = mixed_qkvz.split(
-            [qkv_size, self.value_dim // self.tp_size], dim=-1
-        )
-        z = z.reshape(z.size(0), -1, self.head_v_dim)
-        b, a = ba.chunk(2, dim=-1)
-        core_attn_out = torch.zeros_like(z)
-        cpu_gdn_attention_core(mixed_qkv, b, a, core_attn_out, self.prefix)
-        output.copy_(self.norm(core_attn_out, z).flatten(-2))
+
+def gdn_forward(
+    layer: QwenGatedDeltaNetAttention,
+    md: GDNAttentionMetadata,
+    mixed_qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Run the core of `layer` for one step's metadata into `output`."""
+    num_tokens = md.num_actual_tokens
+    output[num_tokens:].zero_()
+    if num_tokens == 0:
+        return
+    conv_cache, ssm_cache = layer.kv_cache
+    spec_args: list[torch.Tensor | None] = [None, None, None, None]
+    num_decodes = 0
+    decode_args: list[torch.Tensor | None] = [None, None]
+    prefill_indices = prefill_args = None
+    prefill_start = 0
+    checkpoint_args: list[torch.Tensor | None] = [None, None]
+
+    if md.spec_sequence_masks is not None:
+        rows = md.num_spec_decodes
+        mixed = md.num_prefills > 0 or md.num_decodes > 0
+        assert md.spec_state_indices_tensor is not None
+        assert md.num_accepted_tokens is not None
+        assert md.spec_query_start_loc is not None
+        spec_args = [
+            md.spec_token_indx if mixed else None,
+            md.spec_state_indices_tensor[:rows].to(torch.int32),
+            md.num_accepted_tokens[:rows].to(torch.int32),
+            md.spec_query_start_loc[: rows + 1],
+        ]
+        if mixed and md.non_spec_token_indx is not None:
+            prefill_indices = md.non_spec_token_indx
+            prefill_args = (
+                md.prefill_state_indices,
+                md.prefill_query_start_loc,
+                md.has_initial_state,
+            )
+    else:
+        state_indices = md.non_spec_state_indices_tensor
+        query_start_loc = md.non_spec_query_start_loc
+        assert state_indices is not None and query_start_loc is not None
+        decodes, prefills = md.num_decodes, md.num_prefills
+        if decodes:
+            num_decodes = md.num_decode_tokens
+            decode_args = [
+                state_indices[:decodes],
+                query_start_loc[: decodes + 1],
+            ]
+        if prefills:
+            assert md.has_initial_state is not None
+            prefill_start = md.num_decode_tokens
+            rows = slice(decodes, decodes + prefills)
+            prefill_args = (
+                state_indices[rows],
+                query_start_loc[decodes : decodes + prefills + 1] - prefill_start,
+                md.has_initial_state[rows],
+            )
+            # Speculative decoding's wide conv buffers take no checkpoints.
+            wide_conv_buffer = conv_cache.size(1) > layer.conv_kernel_size - 1
+            if md.checkpoint is not None and not wide_conv_buffer:
+                slots = md.checkpoint.state_indices[rows]
+                checkpoint_args = [
+                    md.checkpoint.checkpoint_offsets[rows].masked_fill(
+                        slots == NULL_BLOCK_ID, 0
+                    ),
+                    slots,
+                ]
+
+    torch.ops._C.gdn_forward_cpu(
+        mixed_qkvz[:num_tokens],
+        ba[:num_tokens],
+        conv_cache,
+        layer.conv1d.weight,
+        layer.conv1d._cpu_unpacked_conv_weight,
+        layer.conv1d.bias,
+        layer.A_log,
+        layer.dt_bias,
+        ssm_cache,
+        layer.norm.weight,
+        layer.norm.eps,
+        layer.norm.activation == "sigmoid",
+        layer.num_k_heads // layer.tp_size,
+        layer.head_k_dim,
+        *spec_args,
+        num_decodes,
+        *decode_args,
+        prefill_indices,
+        prefill_start,
+        *(prefill_args or (None, None, None)),
+        *checkpoint_args,
+        output[:num_tokens],
+    )
 
 
 def qwen4_exp_cpu_gdn(

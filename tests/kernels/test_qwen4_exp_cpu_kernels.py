@@ -19,6 +19,12 @@ from tests.models.qwen4_exp.test_ple import (
     _short_conv_dilated_dispatch_pytorch,
 )
 from vllm import _cpu_ops as cpu_ops
+from vllm.model_executor.layers.mamba.checkpoint import (
+    MambaPrefillCheckpointMetadata,
+)
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    QwenGatedDeltaNetAttention,
+)
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.models.qwen4_exp.common import qsa_indexer
@@ -39,6 +45,7 @@ from vllm.models.qwen4_exp.cpu.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 if current_platform.is_cpu() and torch.cpu._is_amx_tile_supported():
@@ -1114,176 +1121,167 @@ def test_qsa_amx_dense_to_sparse_boundary_transition() -> None:
         torch.testing.assert_close(out[0], expected, rtol=2e-2, atol=2e-2)
 
 
-def _gdn_decode_reference(
-    mixed_qkvz,
-    ba,
-    conv_state,
-    conv_weight,
-    A_log,
-    dt_bias,
-    ssm_state,
-    state_indices,
-    num_accepted,
-    cu_seqlens,
-    norm_weight,
-    eps,
-    gate,
-    hk,
-    dk,
-):
-    """The shared CPU GDN decode path followed by RMSNormGated."""
-    from vllm.model_executor.layers.layernorm import RMSNormGated
+class _GDNLayer:
+    """The attributes of a CPU GDN layer that its core reads, with real
+    packed conv weights and caches."""
 
-    tokens = mixed_qkvz.size(0)
-    hv, dv = A_log.numel(), norm_weight.numel()
-    conv_dim = 2 * hk * dk + hv * dv
-    x = mixed_qkvz[:, :conv_dim].contiguous()
-    spec = num_accepted is not None
-    rows = cu_seqlens.numel() - 1
-    conv_out = cpu_ops.causal_conv1d_update_cpu(
-        x=x.view(rows, tokens // rows, conv_dim) if spec else x,
-        conv_states=conv_state.transpose(1, 2),
-        weight=conv_weight,
-        bias=None,
-        silu_activation=True,
-        conv_state_indices=state_indices[:, 0].contiguous() if spec else state_indices,
-        is_weight_packed=True,
-        num_accepted_tokens=num_accepted,
-    ).view(tokens, conv_dim)
-    q, k, v = conv_out.split([hk * dk, hk * dk, hv * dv], dim=-1)
-    q = q.reshape(tokens, hk, dk).contiguous()
-    k = k.reshape(tokens, hk, dk).contiguous()
-    v = v.reshape(tokens, hv, dv).contiguous()
-    b, a = (t.contiguous() for t in ba.chunk(2, dim=-1))
-    state = ssm_state.view(ssm_state.size(0), hv, dk, dv)
-    if spec:
-        core = cpu_ops.fused_sigmoid_gating_delta_rule_update_spec_cpu(
-            A_log=A_log,
-            dt_bias=dt_bias,
-            q=q,
-            k=k,
-            v=v,
-            a=a,
-            b=b,
-            initial_state_source=state,
-            spec_state_indices=state_indices,
-            num_accepted_tokens=num_accepted,
-            cu_seqlens=cu_seqlens,
-            use_qk_l2norm_in_kernel=True,
+    rearrange_mixed_qkv = QwenGatedDeltaNetAttention.rearrange_mixed_qkv
+
+    def __init__(self, gate: str, state_len: int) -> None:
+        hk, dk, hv, dv, width, slots = 2, 128, 4, 128, 4, 16
+        conv_dim = 2 * hk * dk + hv * dv
+        generator = torch.Generator().manual_seed(0)
+
+        def randn(*shape, dtype=torch.bfloat16, scale=1.0):
+            return (torch.randn(*shape, generator=generator) * scale).to(dtype)
+
+        self.num_k_heads, self.head_k_dim = hk, dk
+        self.num_v_heads, self.head_v_dim = hv, dv
+        self.key_dim, self.value_dim, self.tp_size = hk * dk, hv * dv, 1
+        self.conv_kernel_size, self.activation = width, "silu"
+        unpacked = randn(conv_dim, width, scale=0.5)
+        self.conv1d = nn.Module()
+        self.conv1d.weight = cpu_ops.causal_conv1d_weight_pack(unpacked)
+        self.conv1d.bias = None
+        self.conv1d._cpu_unpacked_conv_weight = unpacked
+        self.A_log = randn(hv, dtype=torch.float32, scale=0.1)
+        self.dt_bias = randn(hv, scale=0.1)
+        self.norm = nn.Module()
+        self.norm.weight = randn(dv, scale=0.1) + 1
+        self.norm.eps, self.norm.activation = 1e-6, gate
+        self.kv_cache = [
+            randn(slots, state_len, conv_dim),
+            randn(slots, hv, dv, dk, dtype=torch.float32, scale=0.1),
+        ]
+        self.inputs = (randn(96, conv_dim + hv * dv), randn(96, 2 * hv))
+
+
+def _gdn_scenario(name: str) -> tuple[int, GDNAttentionMetadata]:
+    """(conv state length, metadata) of one batch shape."""
+    i32 = lambda *v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    i64 = lambda *v: torch.tensor(v, dtype=torch.int64)  # noqa: E731
+    narrow, wide = 3, 6  # width - 1, and width - 1 + three draft tokens
+    if name in ("decode", "prefill", "mixed", "checkpoint"):
+        decodes = {"decode": 3, "mixed": 2}.get(name, 0)
+        prefill_lens = {"prefill": [5, 9], "mixed": [4, 7], "checkpoint": [80]}
+        lens = [1] * decodes + prefill_lens.get(name, [])
+        md = GDNAttentionMetadata(
+            num_prefills=len(lens) - decodes,
+            num_prefill_tokens=sum(lens) - decodes,
+            num_decodes=decodes,
+            num_decode_tokens=decodes,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=sum(lens),
+            non_spec_query_start_loc=i32(0, *accumulate(lens)),
+            non_spec_state_indices_tensor=i32(*range(3, 3 + len(lens))),
+            has_initial_state=torch.tensor([i % 2 == 1 for i in range(len(lens))]),
         )
-    else:
-        core = cpu_ops.fused_sigmoid_gating_delta_rule_update_cpu(
-            A_log=A_log,
-            dt_bias=dt_bias,
-            q=q.unsqueeze(0),
-            k=k.unsqueeze(0),
-            v=v.unsqueeze(0),
-            a=a,
-            b=b,
-            initial_state_source=state,
-            initial_state_indices=state_indices,
-            cu_seqlens=cu_seqlens,
-            use_qk_l2norm_in_kernel=True,
+        if name == "checkpoint":
+            md.has_initial_state = torch.tensor([False])
+            md.checkpoint = MambaPrefillCheckpointMetadata(
+                checkpoint_offsets=i32(64), state_indices=i32(12), offsets=[64]
+            )
+        return narrow, md
+    if name == "wide-nonspec":
+        lens = [1, 1, 6]
+        return wide, GDNAttentionMetadata(
+            num_prefills=1,
+            num_prefill_tokens=6,
+            num_decodes=2,
+            num_decode_tokens=2,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=8,
+            non_spec_query_start_loc=i32(0, *accumulate(lens)),
+            non_spec_state_indices_tensor=i32(3, 7, 9),
+            has_initial_state=torch.tensor([True, True, False]),
         )
-    z = mixed_qkvz[:, conv_dim:].reshape(tokens, hv, dv)
-    out = RMSNormGated.forward_static(
-        core.reshape(tokens, hv, dv),
-        z,
-        norm_weight,
-        eps,
-        torch.bfloat16,
-        norm_before_gate=True,
-        activation=gate,
+    spec_lens = {"spec": [4, 4], "spec-ragged": [4, 2], "spec-mixed": [4]}[name]
+    rows = len(spec_lens)
+    md = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=rows,
+        num_spec_decode_tokens=sum(spec_lens),
+        num_actual_tokens=sum(spec_lens),
+        spec_query_start_loc=i32(0, *accumulate(spec_lens)),
+        spec_state_indices_tensor=i32(*range(rows * 4)).view(rows, 4),
+        spec_sequence_masks=torch.ones(rows, dtype=torch.bool),
+        num_accepted_tokens=i32(*[3, 1][:rows]),
+        uniform_spec_sequence_length=4 if name == "spec" else None,
     )
-    return out.reshape(tokens, hv * dv)
+    if name == "spec-mixed":
+        # A five-token prefill chunk ahead of the speculative tokens.
+        md.num_prefills, md.num_prefill_tokens, md.num_actual_tokens = 1, 5, 9
+        md.uniform_spec_sequence_length = 4
+        md.spec_token_indx = i64(5, 6, 7, 8)
+        md.non_spec_token_indx = i64(0, 1, 2, 3, 4)
+        # Metadata may hand out strided views.
+        md.prefill_state_indices = i32(10, 0)[::2]
+        md.prefill_query_start_loc = i32(0, 5)
+        md.has_initial_state = torch.tensor([True])
+    return wide, md
 
 
 @pytest.mark.skipif(
-    not hasattr(torch.ops._C, "gdn_decode_cpu"),
-    reason="GDN decode CPU op is not built",
+    not hasattr(torch.ops._C, "gdn_forward_cpu"),
+    reason="GDN CPU op is not built",
 )
 @pytest.mark.parametrize("gate", ["silu", "sigmoid"])
-@pytest.mark.parametrize("spec", [False, True], ids=["decode", "spec-verify"])
-def test_gdn_decode_cpu_matches_shared_path(spec: bool, gate: str) -> None:
-    """One-op GDN decode must reproduce the shared CPU path: same output and
-    the same conv and recurrent state updates."""
-    hk, dk, hv, dv, width, eps = 2, 128, 4, 128, 4, 1e-6
-    conv_dim = 2 * hk * dk + hv * dv
-    generator = torch.Generator().manual_seed(0)
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "decode",
+        "prefill",
+        "mixed",
+        "checkpoint",
+        "wide-nonspec",
+        "spec",
+        "spec-ragged",
+        "spec-mixed",
+    ],
+)
+def test_gdn_forward_cpu_matches_shared_path(scenario: str, gate: str) -> None:
+    """The one-op GDN core must reproduce the shared CPU path for every batch
+    shape: the same output and the same conv and recurrent cache updates."""
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+    from vllm.model_executor.layers.mamba.ops.cpu import gdn_attention
+    from vllm.models.qwen4_exp.cpu.gdn import gdn_forward
 
-    def randn(*shape, dtype=torch.bfloat16, scale=1.0):
-        return (torch.randn(*shape, generator=generator) * scale).to(dtype)
+    state_len, md = _gdn_scenario(scenario)
+    layer, ref = _GDNLayer(gate, state_len), _GDNLayer(gate, state_len)
+    tokens = md.num_actual_tokens
+    mixed_qkvz, ba = (t[:tokens] for t in layer.inputs)
 
-    if spec:
-        rows, q_len = 2, 4
-        num_slots, cols = 12, q_len
-        state_indices = (
-            torch.randperm(num_slots, generator=generator)[: rows * cols]
-            .view(rows, cols)
-            .to(torch.int32)
-        )
-        num_accepted = torch.tensor([3, 1], dtype=torch.int32)
-        cu_seqlens = torch.arange(0, (rows + 1) * q_len, q_len, dtype=torch.int32)
-        state_len = width - 1 + q_len - 1
+    conv_dim = 2 * layer.key_dim + layer.value_dim
+    mixed_qkv, z = mixed_qkvz.split([conv_dim, layer.value_dim], dim=-1)
+    b, a = ba.chunk(2, dim=-1)
+    core = torch.zeros(tokens, layer.num_v_heads, layer.head_v_dim)
+    core = core.bfloat16()
+    if md.spec_sequence_masks is None and state_len == 3:
+        gdn_attention._cpu_gdn_attention_nonspec(ref, md, mixed_qkv, b, a, core)
     else:
-        rows = q_len = 3
-        num_slots = 6
-        state_indices = torch.tensor([4, 0, 2], dtype=torch.int32)
-        num_accepted = None
-        cu_seqlens = torch.arange(rows + 1, dtype=torch.int32)
-        state_len = width - 1
-    tokens = rows * q_len if spec else rows
+        gdn_attention._cpu_gdn_attention_spec_aware(
+            ref, md, mixed_qkv, b, a, core, 4, state_len
+        )
+    expected = RMSNormGated.forward_static(
+        core,
+        z.reshape(tokens, layer.num_v_heads, layer.head_v_dim),
+        ref.norm.weight,
+        ref.norm.eps,
+        torch.bfloat16,
+        norm_before_gate=True,
+        activation=gate,
+    ).reshape(tokens, -1)
 
-    mixed_qkvz = randn(tokens, conv_dim + hv * dv)
-    ba = randn(tokens, 2 * hv)
-    conv_weight = cpu_ops.causal_conv1d_weight_pack(randn(conv_dim, width))
-    A_log = randn(hv, dtype=torch.float32, scale=0.1)
-    dt_bias = randn(hv, scale=0.1)
-    norm_weight = randn(dv, scale=0.1) + 1
-    conv_state = randn(num_slots, state_len, conv_dim)
-    ssm_state = randn(num_slots, hv, dv, dk, dtype=torch.float32, scale=0.1)
-
-    ref_conv, ref_ssm = conv_state.clone(), ssm_state.clone()
-    expected = _gdn_decode_reference(
-        mixed_qkvz,
-        ba,
-        ref_conv,
-        conv_weight,
-        A_log,
-        dt_bias,
-        ref_ssm,
-        state_indices,
-        num_accepted,
-        cu_seqlens,
-        norm_weight,
-        eps,
-        gate,
-        hk,
-        dk,
-    )
-    out = torch.empty(tokens, hv * dv, dtype=torch.bfloat16)
-    torch.ops._C.gdn_decode_cpu(
-        mixed_qkvz,
-        ba,
-        conv_state,
-        conv_weight,
-        None,
-        A_log,
-        dt_bias,
-        ssm_state,
-        state_indices,
-        num_accepted,
-        cu_seqlens,
-        norm_weight,
-        eps,
-        gate == "sigmoid",
-        hk,
-        dk,
-        out,
-    )
+    out = torch.empty(tokens, layer.value_dim, dtype=torch.bfloat16)
+    gdn_forward(layer, md, mixed_qkvz, ba, out)
     torch.testing.assert_close(out, expected)
-    torch.testing.assert_close(conv_state, ref_conv, rtol=0, atol=0)
-    torch.testing.assert_close(ssm_state, ref_ssm, rtol=0, atol=0)
+    torch.testing.assert_close(layer.kv_cache[0], ref.kv_cache[0], rtol=0, atol=0)
+    torch.testing.assert_close(layer.kv_cache[1], ref.kv_cache[1])
 
 
 @pytest.mark.skipif(
