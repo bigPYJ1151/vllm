@@ -13,7 +13,6 @@
 #include <cmath>
 #include <cstring>
 #include <tuple>
-#include <vector>
 
 #include "common.h"
 #include "gemm.h"
@@ -116,16 +115,6 @@ inline int64_t num_k_splits(int64_t tasks, int64_t k, int64_t min_split_k) {
                   std::max<int64_t>(1, k / min_split_k));
 }
 
-// FP32 scratch for split-K partial sums, kept per thread so repeated calls do
-// not allocate or zero-fill it again.
-float* scratch(int64_t size) {
-  thread_local std::vector<float> buffer;
-  if (static_cast<int64_t>(buffer.size()) < size) {
-    buffer.resize(size);
-  }
-  return buffer.data();
-}
-
 // Sum the FP32 partial results of each K split into out.
 void reduce_splits(const float* partial, at::BFloat16* out, int64_t rows,
                    int64_t n, int64_t splits) {
@@ -149,7 +138,10 @@ void gemv(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
   const int64_t split_pairs =
       at::divup(pairs, num_k_splits(blocks, pairs, 256));
   const int64_t splits = at::divup(pairs, split_pairs);
-  float* partial = splits > 1 ? scratch(splits * n) : nullptr;
+  // FP32 partial sums of each K split (uninitialized; every split writes).
+  const at::Tensor partial_buffer =
+      at::empty({splits > 1 ? splits * n : 0}, at::kFloat);
+  float* partial = partial_buffer.data_ptr<float>();
   at::parallel_for(0, blocks * splits, 0, [&](int64_t begin, int64_t end) {
     for (int64_t task = begin; task < end; ++task) {
       const int64_t block = task / splits;
@@ -202,7 +194,9 @@ void gemm(const at::BFloat16* x, const at::BFloat16* w, at::BFloat16* out,
       at::divup(k_tiles, num_k_splits(mb * nb, k_tiles, 16));
   const int64_t splits = at::divup(k_tiles, split_tiles);
   const int64_t split_k = split_tiles * TILE_K;
-  float* partial = splits > 1 ? scratch(splits * rows * n) : nullptr;
+  const at::Tensor partial_buffer =
+      at::empty({splits > 1 ? splits * rows * n : 0}, at::kFloat);
+  float* partial = partial_buffer.data_ptr<float>();
   at::parallel_for(0, nb * splits * mb, 0, [&](int64_t begin, int64_t end) {
     alignas(64) float tile[BLOCK_M * BLOCK_N];
     for (int64_t task = begin; task < end; ++task) {
