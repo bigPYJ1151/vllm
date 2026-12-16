@@ -46,7 +46,7 @@ constexpr int64_t kFp8W8A16 = 2;
 constexpr int64_t kMxfp4 = 4;
 constexpr int64_t kSiluAndMul = 0;
 // Up to this many tokens the routed experts skip fused_experts_cpu's token
-// sorting and padding and run as two passes of FP8 GEMVs.
+// sorting and padding and run as two passes of GEMVs.
 constexpr int64_t kMaxSmallBatchTokens = 4;
 
 inline float round_bf16(float v) {

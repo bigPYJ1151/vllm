@@ -71,10 +71,8 @@ class Qwen4ExpPLEMxfp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             layer.register_embedding_weight(name, parameter, data)
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
-        values = layer.weight.view(torch.uint8)[input_].view(torch.float8_e4m3fn)
-        exponents = layer.weight_scale[input_].to(torch.int32) - 127
-        rows = values.float().unflatten(-1, (-1, _MXFP8_BLOCK_SIZE))
-        rows = rows * torch.exp2(exponents.float()).unsqueeze(-1)
+        rows = layer.weight[input_].float().unflatten(-1, (-1, _MXFP8_BLOCK_SIZE))
+        rows = rows * torch.exp2(layer.weight_scale[input_].float() - 127).unsqueeze(-1)
         return rows.flatten(-2).to(layer.params_dtype)
 
     def dequantize(
@@ -94,10 +92,8 @@ def _embedding_method(
 ) -> Qwen4ExpPLEEmbeddingMethod:
     """The shared PLE format selection, plus CPU-only MXFP8 tables."""
     if isinstance(quant_config, CompressedTensorsConfig):
-        scheme = quant_config.get_scheme_dict(None, layer_name=prefix)
-        if scheme is not None and CompressedTensorsConfig._is_mxfp8(
-            scheme.get("weights")
-        ):
+        scheme = quant_config.get_scheme_dict(None, layer_name=prefix) or {}
+        if CompressedTensorsConfig._is_mxfp8(scheme.get("weights")):
             return Qwen4ExpPLEMxfp8EmbeddingMethod()
     return Qwen4ExpPLEEmbeddingMethod.from_quant_config(
         quant_config, prefix, embedding_dtype
