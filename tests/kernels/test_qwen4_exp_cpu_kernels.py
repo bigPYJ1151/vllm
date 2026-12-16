@@ -1324,21 +1324,39 @@ def test_gdn_forward_cpu_matches_shared_path(scenario: str, gate: str) -> None:
     reason="Qwen MoE CPU op needs an AMX build and host",
 )
 @pytest.mark.parametrize("num_tokens", [1, 4, 5, 40])
-def test_qwen_moe_cpu_matches_composed_block(num_tokens: int) -> None:
-    """The one-op MoE block must match router top-k softmax, the block-FP8
-    routed experts and the sigmoid-gated shared expert run separately."""
+@pytest.mark.parametrize("expert_format", ["fp8", "mxfp4"])
+def test_qwen_moe_cpu_matches_composed_block(
+    num_tokens: int, expert_format: str
+) -> None:
+    """The one-op MoE block must match router top-k softmax, the block-FP8 or
+    MXFP4 routed experts and the sigmoid-gated shared expert run separately."""
     from tests.kernels.moe.test_cpu_quant_fused_moe import (
         BLOCK_SIZE,
+        MXFP4QuantizeUtil,
         _make_fp8_moe_weights,
         _prepack_experts,
+        _prepack_mxfp4_experts,
     )
 
     hidden, inter, shared_inter, experts, top_k = 256, 256, 128, 16, 4
     torch.manual_seed(0)
     x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
     router = torch.randn(experts, hidden, dtype=torch.bfloat16) / 16
-    w1, w2, w1_s, w2_s = _make_fp8_moe_weights(experts, inter, hidden, BLOCK_SIZE)
-    pw1, pw2 = _prepack_experts(w1), _prepack_experts(w2)
+    if expert_format == "fp8":
+        method, block_size = cpu_ops.CPUQuantMethod.FP8_W8A16, BLOCK_SIZE
+        w1, w2, w1_s, w2_s = _make_fp8_moe_weights(experts, inter, hidden, block_size)
+        pw1, pw2 = _prepack_experts(w1), _prepack_experts(w2)
+    else:
+        method, block_size = cpu_ops.CPUQuantMethod.MXFP4, [1, 32]
+        packed = []
+        for shape in ((experts, 2 * inter, hidden), (experts, hidden, inter)):
+            w, w_s = MXFP4QuantizeUtil.quantize(
+                torch.randn(shape, dtype=torch.bfloat16) / 10
+            )
+            packed.append(
+                _prepack_mxfp4_experts(w, w_s.reshape(*shape[:2], shape[2] // 32))
+            )
+        (pw1, w1_s), (pw2, w2_s) = packed
     gate_up = torch.randn(2 * shared_inter, hidden, dtype=torch.bfloat16) / 16
     down = torch.randn(hidden, shared_inter, dtype=torch.bfloat16) / 16
     shared_gate = torch.randn(1, hidden, dtype=torch.bfloat16) / 16
@@ -1354,12 +1372,12 @@ def test_qwen_moe_cpu_matches_composed_block(num_tokens: int) -> None:
         pw2,
         topk_weights,
         topk_ids.to(torch.int32),
-        cpu_ops.CPUQuantMethod.FP8_W8A16,
+        method,
         w1_s,
         w2_s,
         None,
         None,
-        BLOCK_SIZE,
+        block_size,
         is_vnni=True,
     )
     g, u = F.linear(x, gate_up).float().chunk(2, dim=-1)
@@ -1374,7 +1392,7 @@ def test_qwen_moe_cpu_matches_composed_block(num_tokens: int) -> None:
         pw2,
         w1_s,
         w2_s,
-        BLOCK_SIZE,
+        block_size,
         top_k,
         torch.ops._C.convert_weight_packed(gate_up),
         torch.ops._C.convert_weight_packed(down),
