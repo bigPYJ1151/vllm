@@ -30,6 +30,10 @@ from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.models.qwen4_exp.common import qsa_indexer
 from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
 from vllm.models.qwen4_exp.cpu.hyperconnection import GatedResidual
+from vllm.models.qwen4_exp.cpu.ngram_embedding import (
+    Qwen4ExpPLEEmbedding,
+    Qwen4ExpPLEMxfp8EmbeddingMethod,
+)
 from vllm.models.qwen4_exp.cpu.ops.ple import ple_gate, ple_ngram_ids
 from vllm.models.qwen4_exp.cpu.ops.qsa import (
     qsa_compress_groups_with_ratio,
@@ -286,6 +290,37 @@ def test_cpu_ple_ngram_ids_match_reference_and_reuse_output() -> None:
 
     assert actual.data_ptr() == output.data_ptr()
     assert torch.equal(actual, expected)
+
+
+def test_cpu_ple_mxfp8_embedding_loads_shards_and_decodes_rows(
+    dist_init: None,
+) -> None:
+    del dist_init
+    torch.manual_seed(0)
+    num_rows, dim, shard_rows = 37, 64, 20
+    weight = torch.randn(num_rows, dim).clamp(-400, 400).to(torch.float8_e4m3fn)
+    weight_scale = torch.randint(117, 137, (num_rows, dim // 32), dtype=torch.uint8)
+    embedding = Qwen4ExpPLEEmbedding(
+        num_rows,
+        dim,
+        params_dtype=torch.bfloat16,
+        padding_size=16,
+        prefix="ngram_embedding",
+        embedding_method=Qwen4ExpPLEMxfp8EmbeddingMethod(),
+    )
+    for param, full in (
+        (embedding.weight, weight),
+        (embedding.weight_scale, weight_scale),
+    ):
+        for start in range(0, num_rows, shard_rows):
+            param.weight_loader(
+                param, full[start : start + shard_rows], checkpoint_start=start
+            )
+
+    ids = torch.tensor([[0, 19, 20], [36, 5, 19]])
+    scales = torch.exp2(weight_scale[ids].float() - 127).repeat_interleave(32, -1)
+    expected = (weight[ids].float() * scales).to(torch.bfloat16)
+    assert torch.equal(embedding(ids), expected)
 
 
 @requires_triton_cpu
