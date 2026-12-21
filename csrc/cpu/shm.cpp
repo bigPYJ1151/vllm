@@ -394,8 +394,11 @@ class SHMManager {
 };
 
 namespace shm_cc_ops {
+// One thread's share of a collective: thread `i` of every rank exchanges the
+// same slice through its own ThreadSHMContext.
 template <typename scalar_t, typename F>
-void shm_cc_loop(ThreadSHMContext* ctx, int64_t elem_num, F&& inner_func) {
+void shm_cc_thread(ThreadSHMContext* ctx, int i, int64_t elem_num,
+                   F&& inner_func) {
   int thread_num = ctx->thread_num;
   int64_t total_bytes = elem_num * sizeof(scalar_t);
   int64_t total_units_num =
@@ -408,23 +411,28 @@ void shm_cc_loop(ThreadSHMContext* ctx, int64_t elem_num, F&& inner_func) {
       sizeof(scalar_t);  // Note: double buffer
   int64_t per_thread_elem_num = per_unit_elem_num * per_thread_units_num;
 
+  int64_t offset = i * per_thread_elem_num;
+  int64_t end = std::min(elem_num, offset + per_thread_elem_num);
+  int64_t curr_elem_num =
+      std::min(max_per_thread_iteration_elem_num, end - offset);
+  ThreadSHMContext* thread_ctx = ctx + i;
+  bool fast_mode = ((end - offset) <= max_per_thread_iteration_elem_num);
+
+  while (curr_elem_num > 0) {
+    inner_func(thread_ctx, offset, curr_elem_num, fast_mode);
+
+    thread_ctx->next_stamp();
+    thread_ctx->next_buffer();
+    offset += max_per_thread_iteration_elem_num;
+    curr_elem_num = std::min(max_per_thread_iteration_elem_num, end - offset);
+  }
+}
+
+template <typename scalar_t, typename F>
+void shm_cc_loop(ThreadSHMContext* ctx, int64_t elem_num, F&& inner_func) {
 #pragma omp parallel for schedule(static, 1)
-  for (int i = 0; i < thread_num; ++i) {
-    int64_t offset = i * per_thread_elem_num;
-    int64_t end = std::min(elem_num, offset + per_thread_elem_num);
-    int64_t curr_elem_num =
-        std::min(max_per_thread_iteration_elem_num, end - offset);
-    ThreadSHMContext* thread_ctx = ctx + i;
-    bool fast_mode = ((end - offset) <= max_per_thread_iteration_elem_num);
-
-    while (curr_elem_num > 0) {
-      inner_func(thread_ctx, offset, curr_elem_num, fast_mode);
-
-      thread_ctx->next_stamp();
-      thread_ctx->next_buffer();
-      offset += max_per_thread_iteration_elem_num;
-      curr_elem_num = std::min(max_per_thread_iteration_elem_num, end - offset);
-    }
+  for (int i = 0; i < ctx->thread_num; ++i) {
+    shm_cc_thread<scalar_t>(ctx, i, elem_num, inner_func);
   }
 }
 
@@ -479,16 +487,14 @@ void memcpy(void* dst, void* src, const int64_t bytes) {
 
 template <typename scalar_t, int RANKS>
 void all_reduce_sum_impl(ThreadSHMContext* ctx, scalar_t* data,
-                         size_t elem_num) {
+                         size_t elem_num, int thread_id) {
   CPU_KERNEL_GUARD_IN(all_reduce_sum_impl)
   using vec_t = typename KernelVecType<scalar_t>::scalar_vec_t;
   constexpr int64_t vec_elem_num = vec_t::get_elem_num();
   const int worldsize = ctx->group_size;
 
-  shm_cc_ops::shm_cc_loop<scalar_t>(
-      ctx, elem_num,
-      [&](ThreadSHMContext* thread_ctx, int64_t data_offset,
-          int64_t data_elem_num, bool fast_mode) {
+  auto inner_func = [&](ThreadSHMContext* thread_ctx, int64_t data_offset,
+                        int64_t data_elem_num, bool fast_mode) {
         int rank = thread_ctx->rank;
         scalar_t* thread_shm_ptr =
             thread_ctx->get_thread_shm_ptr<scalar_t>(rank);
@@ -539,29 +545,147 @@ void all_reduce_sum_impl(ThreadSHMContext* ctx, scalar_t* data,
           reduced_data.save(thread_data_ptr + i,
                             data_elem_num - aligned_data_elem_num);
         }
-      });
+      };
+  if (thread_id < 0) {
+    shm_cc_ops::shm_cc_loop<scalar_t>(ctx, elem_num, inner_func);
+  } else {
+    shm_cc_ops::shm_cc_thread<scalar_t>(ctx, thread_id, elem_num, inner_func);
+  }
+}
+// Reduce-scatter + all-gather variant of all_reduce_sum_impl. Every thread
+// still owns one contiguous range of the tensor, but inside the range rank r
+// only reduces the r-th slice and the other ranks copy the reduced slice back,
+// so each rank reads about 3x (instead of 5x) the range from memory and the
+// reduction is not repeated on every rank. Two barriers per iteration.
+template <typename scalar_t, int RANKS>
+void all_reduce_sum_rs_impl(ThreadSHMContext* ctx, scalar_t* data,
+                            size_t elem_num) {
+  CPU_KERNEL_GUARD_IN(all_reduce_sum_rs_impl)
+  using vec_t = typename KernelVecType<scalar_t>::scalar_vec_t;
+  constexpr int64_t vec_elem_num = vec_t::get_elem_num();
+  constexpr int64_t slice_align = 64 / sizeof(scalar_t);
 
-  return;
+  shm_cc_ops::shm_cc_loop<scalar_t>(
+      ctx, elem_num,
+      [&](ThreadSHMContext* thread_ctx, int64_t data_offset,
+          int64_t data_elem_num, bool fast_mode) {
+        const int rank = thread_ctx->rank;
+        scalar_t* thread_shm_ptr =
+            thread_ctx->get_thread_shm_ptr<scalar_t>(rank);
+        scalar_t* thread_data_ptr = data + data_offset;
+
+        int remote_ranks[RANKS - 1];
+        scalar_t* remote_data_ptrs[RANKS - 1];
+        vec_op::unroll_loop<int, RANKS - 1>([&](int idx) {
+          remote_ranks[idx] = thread_ctx->get_swizzled_rank(idx + 1);
+          remote_data_ptrs[idx] =
+              thread_ctx->get_thread_shm_ptr<scalar_t>(remote_ranks[idx]);
+        });
+
+        const int64_t slice_elem_num =
+            (((data_elem_num + RANKS - 1) / RANKS + slice_align - 1) /
+             slice_align) *
+            slice_align;
+        auto slice_begin = [&](int r) {
+          return std::min<int64_t>(static_cast<int64_t>(r) * slice_elem_num,
+                                   data_elem_num);
+        };
+
+        if (!fast_mode) {
+          thread_ctx->wait_for_all(ThreadSHMContext::check_no_buffer_conflict);
+        }
+
+        // Barrier 1: every rank has published its range.
+        shm_cc_ops::memcpy_to_shm(thread_shm_ptr, thread_data_ptr,
+                                  data_elem_num * sizeof(scalar_t));
+        thread_ctx->commit_ready_stamp();
+        thread_ctx->wait_for_all(ThreadSHMContext::check_stamp_ready);
+        thread_ctx->next_stamp();
+
+        // Reduce this rank's slice and publish it in the shm buffer.
+        const int64_t begin = slice_begin(rank);
+        const int64_t end = slice_begin(rank + 1);
+        const int64_t aligned_end =
+            begin + ((end - begin) / vec_elem_num) * vec_elem_num;
+        int64_t i = begin;
+#pragma GCC unroll 4
+        for (; i < aligned_end; i += vec_elem_num) {
+          vec_t local_data(thread_data_ptr + i);  // load from cache
+          vec_op::FP32Vec16 local_data_fp32(local_data);
+          vec_op::unroll_loop<int, RANKS - 1>([&](int idx) {
+            vec_t remote_data(true, remote_data_ptrs[idx] + i);  // stream load
+            vec_op::FP32Vec16 remote_data_fp32(remote_data);
+            local_data_fp32 = local_data_fp32 + remote_data_fp32;
+          });
+          vec_t reduced_data(local_data_fp32);
+          reduced_data.save(thread_data_ptr + i);
+          reduced_data.save(thread_shm_ptr + i);
+        }
+        if (i < end) {
+          vec_t local_data(thread_data_ptr + i);
+          vec_op::FP32Vec16 local_data_fp32(local_data);
+          vec_op::unroll_loop<int, RANKS - 1>([&](int idx) {
+            vec_t remote_data(true, remote_data_ptrs[idx] + i);
+            vec_op::FP32Vec16 remote_data_fp32(remote_data);
+            local_data_fp32 = local_data_fp32 + remote_data_fp32;
+          });
+          vec_t reduced_data(local_data_fp32);
+          reduced_data.save(thread_data_ptr + i, end - i);
+          reduced_data.save(thread_shm_ptr + i, end - i);
+        }
+
+        // Barrier 2: every rank has published its reduced slice.
+        thread_ctx->commit_ready_stamp();
+        thread_ctx->wait_for_all(ThreadSHMContext::check_stamp_ready);
+
+        // All-gather: copy the other ranks' reduced slices.
+        vec_op::unroll_loop<int, RANKS - 1>([&](int idx) {
+          const int64_t slice_start = slice_begin(remote_ranks[idx]);
+          const int64_t slice_end = slice_begin(remote_ranks[idx] + 1);
+          if (slice_end > slice_start) {
+            shm_cc_ops::memcpy_from_shm(
+                thread_data_ptr + slice_start,
+                remote_data_ptrs[idx] + slice_start,
+                (slice_end - slice_start) * sizeof(scalar_t));
+          }
+        });
+      });
 }
 };  // namespace shm_cc_ops
 
 std::vector<std::unique_ptr<SHMManager>> SHMManager::SingletonInstances = {};
 std::mutex SHMManager::SingletonInstancesLock = {};
 
+// Below this size the single-barrier all-reduce is faster: the reduce-scatter
+// variant pays a second barrier.
+constexpr size_t kRSAllReduceMinBytes = 1 << 20;
+
+template <typename scalar_t, int RANKS>
+void shm_allreduce_sum_ranks(ThreadSHMContext* ctx, scalar_t* data,
+                             size_t elem_num, int thread_id) {
+  if (thread_id < 0 && elem_num * sizeof(scalar_t) >= kRSAllReduceMinBytes) {
+    shm_cc_ops::all_reduce_sum_rs_impl<scalar_t, RANKS>(ctx, data, elem_num);
+  } else {
+    shm_cc_ops::all_reduce_sum_impl<scalar_t, RANKS>(ctx, data, elem_num,
+                                                     thread_id);
+  }
+}
+
 template <typename scalar_t>
-void shm_allreduce_sum(ThreadSHMContext* ctx, scalar_t* data, size_t elem_num) {
+void shm_allreduce_sum(ThreadSHMContext* ctx, scalar_t* data, size_t elem_num,
+                       int thread_id = -1) {
   switch (ctx->group_size) {
     case 2:
-      shm_cc_ops::all_reduce_sum_impl<scalar_t, 2>(ctx, data, elem_num);
+      shm_allreduce_sum_ranks<scalar_t, 2>(ctx, data, elem_num, thread_id);
       break;
     case 3:
-      shm_cc_ops::all_reduce_sum_impl<scalar_t, 3>(ctx, data, elem_num);
+      shm_allreduce_sum_ranks<scalar_t, 3>(ctx, data, elem_num, thread_id);
       break;
     case 4:
-      shm_cc_ops::all_reduce_sum_impl<scalar_t, 4>(ctx, data, elem_num);
+      shm_allreduce_sum_ranks<scalar_t, 4>(ctx, data, elem_num, thread_id);
       break;
     case 8:
-      shm_cc_ops::all_reduce_sum_impl<scalar_t, 8>(ctx, data, elem_num);
+      shm_allreduce_sum_ranks<scalar_t, 8>(ctx, data, elem_num, thread_id);
       break;
     default:
       TORCH_CHECK(false,
@@ -853,6 +977,28 @@ std::vector<torch::Tensor> shm_recv_tensor_list(int64_t handle, int64_t src) {
       SHMManager::get_singleton_instance(handle)->get_shm_ctx(), src);
   CPU_KERNEL_GUARD_OUT(shm_recv_tensor_list)
   return tensor_list;
+}
+
+// For kernels already running inside an OpenMP team of the communicator's
+// thread count: every team thread calls shm_allreduce_bf16_thread with its own
+// thread id, and the reduced data is complete once the team synchronizes.
+void* shm_thread_contexts(int64_t handle, int64_t& thread_num) {
+  ThreadSHMContext* ctx =
+      SHMManager::get_singleton_instance(handle)->get_shm_ctx();
+  thread_num = ctx->thread_num;
+  return ctx;
+}
+
+void shm_allreduce_bf16_thread(void* contexts, int thread_id,
+                               c10::BFloat16* data, int64_t elem_num) {
+  shm_allreduce_sum(static_cast<ThreadSHMContext*>(contexts), data, elem_num,
+                    thread_id);
+}
+
+void shm_allreduce_f32_thread(void* contexts, int thread_id, float* data,
+                              int64_t elem_num) {
+  shm_allreduce_sum(static_cast<ThreadSHMContext*>(contexts), data, elem_num,
+                    thread_id);
 }
 
 int64_t init_shm_manager(const std::string& name, const int64_t group_size,
