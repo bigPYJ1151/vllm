@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for CPU FP8 / MXFP4 scaled-mm GEMM kernels.
+"""Tests for CPU FP8 / MXFP4 / int4 scaled-mm GEMM kernels.
 
 Covers:
   * fp8_scaled_mm_cpu (W8A16)
   * fp8_scaled_mm_with_quant (W8A8)
   * mxfp4_scaled_mm_cpu (W4A16)
+  * int4_scaled_mm_cpu with a fused residual (fractional_q4 W4A8)
 
 Run `pytest tests/kernels/quantization/test_cpu_fp8_scaled_mm.py -v`.
 """
@@ -24,6 +25,11 @@ from vllm.model_executor.kernels.linear.fp8.cpu import (
 )
 from vllm.model_executor.kernels.linear.mxfp4 import MxFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.mxfp4.cpu import CPUMxFp4LinearKernel
+from vllm.model_executor.layers.quantization.fractional_q4 import (
+    FractionalQ4Config,
+    FractionalQ4W4A8LinearMethod,
+    _unpack_u4_nk,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
@@ -752,3 +758,44 @@ def test_cpu_mxfp4_linear_kernel_rejects_fp32():
     )
     with pytest.raises(ValueError, match="bfloat16/float16"):
         kernel.process_weights_after_loading(layer)
+
+
+# ---------------------------------------------------------------------------
+# fractional_q4 W4A8: int4_scaled_mm_cpu with the fused per-group residual
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("M", [1, 33, 300])
+@pytest.mark.parametrize("N", [80, 4096])
+@pytest.mark.parametrize("offset_center", [-8.0, -3.0])
+def test_cpu_fractional_q4_w4a8_linear(M: int, N: int, offset_center: float):
+    """fractional_q4 weights (q + float offset) * scale on the CPU W4A8 path,
+    against exact weights with the same per-token int8 activations. N=80 is not
+    a multiple of the 32-column tile (e.g. a vocab-parallel lm_head shard)."""
+    torch.manual_seed(0)
+    K, group_size = 512, 256
+    method = FractionalQ4W4A8LinearMethod(FractionalQ4Config(group_size=group_size))
+    layer = torch.nn.Module()
+    method.create_weights(
+        layer, K, [N], K, N, torch.bfloat16, weight_loader=lambda *a, **kw: None
+    )
+    layer.weight_packed.data.copy_(
+        torch.randint(0, 256, (N, K // 2), dtype=torch.uint8)
+    )
+    scale = (torch.rand(N, K // group_size) * 0.02 + 0.005).half()
+    offset = (offset_center + torch.randn(N, K // group_size) * 2).half()
+    layer.weight_scale.data.copy_(scale)
+    layer.weight_offset.data.copy_(offset)
+    q = _unpack_u4_nk(layer.weight_packed.data.clone()).view(N, -1, group_size)
+    w = (q + offset.float()[..., None]) * scale.float()[..., None]
+
+    method.process_weights_after_loading(layer)
+    x = torch.randn(M, K, dtype=torch.bfloat16)
+    out = method.apply(layer, x)
+
+    x_scale = x.float().abs().amax(-1, keepdim=True) / 127
+    x_q = (x.float() / x_scale).round().clamp(-127, 127) * x_scale
+    ref = x_q @ w.view(N, K).t()
+    assert layer.use_cpu_w4a8
+    assert out.shape == (M, N) and out.is_contiguous()
+    torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=5e-2)
