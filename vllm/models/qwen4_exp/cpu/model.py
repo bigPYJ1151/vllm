@@ -65,6 +65,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from .decode_engine import Qwen4ExpDecodeEngine
 from .gdn import Qwen4ExpCPUGatedDeltaNet
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .ple_layer import Qwen4ExpPLELayer
@@ -199,16 +200,29 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         ):
             return
         gate, gate_up, down, shared_gate = self._fused_projections()
+        # One packed [router | shared gate_up | shared gate (padded to 16
+        # rows)] weight for the decode engine; packing keeps 32-row blocks
+        # contiguous, so the op's router and gate_up are views of it.
+        num_router, num_gate_up = gate.weight.size(0), gate_up.weight.size(0)
+        assert num_router % 32 == 0 and num_gate_up % 32 == 0
+        gate_rows = torch.zeros(
+            16, shared_gate.weight.size(1), dtype=shared_gate.weight.dtype
+        )
+        gate_rows[:1] = shared_gate.weight
+        merged = torch.ops._C.convert_weight_packed(
+            torch.cat([gate.weight, gate_up.weight, gate_rows])
+        )
         self._fused = {
-            "router": torch.ops._C.convert_weight_packed(gate.weight),
+            "router": merged[:num_router],
             "w13": routed.w13_weight.data,
             "w2": routed.w2_weight.data,
             "w13_scale": quant_config.w1_scale,
             "w2_scale": quant_config.w2_scale,
             "block_shape": self._expert_block_shape,
-            "shared_gate_up": torch.ops._C.convert_weight_packed(gate_up.weight),
+            "shared_gate_up": merged[num_router : num_router + num_gate_up],
             "shared_down": torch.ops._C.convert_weight_packed(down.weight),
             "shared_gate": shared_gate.weight.data.view(-1).contiguous(),
+            "merged": merged,
         }
         # The fused op reads only the copies above.
         for proj in (gate, gate_up, down, shared_gate):
@@ -611,6 +625,18 @@ class Qwen4ExpModel(nn.Module):
         return loaded
 
 
+def _dbg_time(m, key, t0, ids):  # DEBUG-TIMING
+    import time
+    if ids is None or ids.numel() > 16:
+        return
+    key = f"{key}_m{ids.numel()}"
+    acc = m.__dict__.setdefault("_dbg", {})
+    acc[key] = acc.get(key, 0) + time.perf_counter() - t0
+    acc[key + "_n"] = acc.get(key + "_n", 0) + 1
+    if acc[key + "_n"] % 128 == 0:
+        print("fwd ms", key, round(acc[key] * 1e3 / acc[key + "_n"], 3), flush=True)
+
+
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
@@ -662,6 +688,28 @@ class Qwen4ExpForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters(self.model.layers)
+        self._decode_engine: Qwen4ExpDecodeEngine | None = None
+
+    def process_weights_after_loading(self) -> None:
+        self._decode_engine = Qwen4ExpDecodeEngine.maybe_create(self.model)
+
+    def decode_step(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        kwargs: dict[str, object],
+    ) -> torch.Tensor | None:
+        """Final hidden states of a one-token decode step run by the decode
+        engine, or None to run the model."""
+        if self._decode_engine is None or inputs_embeds is not None:
+            return None
+        return self._decode_engine.forward(
+            input_ids,
+            positions,
+            kwargs.get("query_start_loc"),  # type: ignore[arg-type]
+            kwargs.get("ngram_context"),  # type: ignore[arg-type]
+        )
 
     @staticmethod
     def get_model_state_cls():
@@ -677,15 +725,23 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
+        import os, time  # DEBUG-TIMING
+        _t0 = time.perf_counter()  # DEBUG-TIMING
+        hidden_states = self.decode_step(input_ids, positions, inputs_embeds, kwargs)
+        if hidden_states is not None:
+            _dbg_time(self, "engine_fwd", _t0, input_ids)  # DEBUG-TIMING
+            return hidden_states
         # Forward kwargs unchanged so Qwen4ExpModelState.prepare_inputs
         # (query_start_loc / ngram_context) reaches Qwen4ExpModel.
-        return self.model(
+        _out = self.model(
             input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             **kwargs,
         )
+        _dbg_time(self, "model_fwd", _t0, input_ids)  # DEBUG-TIMING
+        return _out  # DEBUG-TIMING
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -947,7 +1003,15 @@ class Qwen4ExpForConditionalGeneration(
     ) -> torch.Tensor | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
-        return self.language_model.model(
+        import time  # DEBUG-TIMING
+        _t0 = time.perf_counter()  # DEBUG-TIMING
+        hidden_states = self.language_model.decode_step(
+            input_ids, positions, inputs_embeds, kwargs
+        )
+        if hidden_states is not None:
+            _dbg_time(self, "engine_fwd", _t0, input_ids)  # DEBUG-TIMING
+            return hidden_states
+        _out = self.language_model.model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
@@ -955,6 +1019,8 @@ class Qwen4ExpForConditionalGeneration(
             query_start_loc=kwargs.get("query_start_loc"),
             ngram_context=kwargs.get("ngram_context"),
         )
+        _dbg_time(self, "model_fwd", _t0, input_ids)  # DEBUG-TIMING
+        return _out  # DEBUG-TIMING
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper | WeightsMapper(

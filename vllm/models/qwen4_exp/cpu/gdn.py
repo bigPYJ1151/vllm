@@ -18,12 +18,26 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from .decode_engine import keep_weights_for_packing, pack_projections
+
 
 class Qwen4ExpCPUGatedDeltaNet(QwenGatedDeltaNetAttention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         assert not self.gqa_interleaved_layout and self.activation == "silu"
         assert self.norm.activation in ("silu", "sigmoid")
+        # Weights packed for the decode engine: [qkvz | ba] and out_proj.
+        self.packed_in_proj: torch.Tensor | None = None
+        self.packed_out_proj: torch.Tensor | None = None
+        self._pack = __import__("os").environ.get("QWEN4_NO_PACK_GDN") != "1" and keep_weights_for_packing(
+            self.in_proj_qkvz, self.in_proj_ba, self.out_proj
+        )
+        assert not (self._pack and self.disable_tp_for_ba_proj)
+
+    def process_weights_after_loading(self) -> None:
+        if self._pack and self.packed_in_proj is None:
+            self.packed_in_proj = pack_projections(self.in_proj_qkvz, self.in_proj_ba)
+            self.packed_out_proj = pack_projections(self.out_proj)
 
     def forward_cpu(self, hidden_states: torch.Tensor) -> torch.Tensor:
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)

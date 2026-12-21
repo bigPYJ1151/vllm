@@ -226,6 +226,35 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
 
+int64_t qwen4_decode_create(int64_t shm_handle, int64_t hidden,
+                            int64_t hc_count, int64_t lowrank, double eps,
+                            int64_t hc_rank, int64_t hc_ranks);
+void qwen4_decode_add_gdn_layer(int64_t handle, const std::vector<at::Tensor>& hc,
+                                const std::vector<at::Tensor>& gdn,
+                                const std::vector<at::Tensor>& moe,
+                                const std::vector<at::Tensor>& cache,
+                                int64_t num_k_heads, int64_t head_k_dim,
+                                double norm_eps, bool sigmoid_gate,
+                                int64_t num_experts, int64_t top_k);
+void qwen4_decode_add_qsa_layer(int64_t handle, const std::vector<at::Tensor>& hc,
+                                const std::vector<at::Tensor>& qsa,
+                                const std::vector<at::Tensor>& moe,
+                                const std::vector<at::Tensor>& cache,
+                                int64_t num_heads, int64_t head_dim,
+                                int64_t index_heads, int64_t index_dim,
+                                int64_t compress_ratio, int64_t token_topk,
+                                double norm_eps,
+                                const std::vector<int64_t>& rope,
+                                int64_t num_experts, int64_t top_k);
+void qwen4_decode_forward(int64_t handle, at::Tensor& hidden, at::Tensor& block,
+                          at::Tensor& injection, bool has_pending,
+                          const at::Tensor& meta,
+                          const std::vector<at::Tensor>& block_tables,
+                          int64_t first_layer, int64_t end_layer);
+double qwen4_decode_barrier_bench(int64_t handle, int64_t iters);
+at::Tensor qwen4_decode_enable_trace(int64_t handle, int64_t cap);
+double qwen4_decode_stream_bench(int64_t handle, int64_t iters, int64_t mode);
+
 at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
                         at::Tensor& w13, at::Tensor& w2,
                         const at::Tensor& w13_scale, const at::Tensor& w2_scale,
@@ -1021,6 +1050,34 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? shared_gate_up, Tensor? shared_down, Tensor? shared_gate) "
       "-> Tensor");
   ops.impl("qwen_moe_cpu", torch::kCPU, &qwen_moe_cpu);
+
+  ops.def(
+      "qwen4_decode_create(int shm_handle, int hidden, int hc_count, "
+      "int lowrank, float eps, int hc_rank, int hc_ranks) -> int",
+      &qwen4_decode_create);
+  ops.def(
+      "qwen4_decode_add_gdn_layer(int handle, Tensor[] hc, Tensor[] gdn, "
+      "Tensor[] moe, Tensor[] cache, int num_k_heads, int head_k_dim, "
+      "float norm_eps, bool sigmoid_gate, int num_experts, int top_k) -> ()",
+      &qwen4_decode_add_gdn_layer);
+  ops.def(
+      "qwen4_decode_add_qsa_layer(int handle, Tensor[] hc, Tensor[] qsa, "
+      "Tensor[] moe, Tensor[] cache, int num_heads, int head_dim, "
+      "int index_heads, int index_dim, int compress_ratio, int token_topk, "
+      "float norm_eps, "
+      "int[] rope, int num_experts, int top_k) -> ()",
+      &qwen4_decode_add_qsa_layer);
+  ops.def(
+      "qwen4_decode_forward(int handle, Tensor! hidden, Tensor! block, "
+      "Tensor! injection, bool has_pending, Tensor meta, Tensor[] block_tables, "
+      "int first_layer, int end_layer) -> ()");
+  ops.impl("qwen4_decode_forward", torch::kCPU, &qwen4_decode_forward);
+  ops.def("qwen4_decode_barrier_bench(int handle, int iters) -> float",
+          &qwen4_decode_barrier_bench);
+  ops.def("qwen4_decode_enable_trace(int handle, int cap) -> Tensor",
+          &qwen4_decode_enable_trace);
+  ops.def("qwen4_decode_stream_bench(int handle, int iters, int mode) -> float",
+          &qwen4_decode_stream_bench);
 
   ops.def(
       "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "

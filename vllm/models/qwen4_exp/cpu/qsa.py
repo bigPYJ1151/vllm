@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
 
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
+from .decode_engine import keep_weights_for_packing, pack_projections
 from .qsa_indexer import QSAIndexer
 
 _AMX_SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
@@ -435,6 +436,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        # Weights packed for the decode engine: [qkv | indexer qk] and o_proj.
+        self.packed_qkv: torch.Tensor | None = None
+        self.packed_o_proj: torch.Tensor | None = None
+        self._pack = __import__("os").environ.get("QWEN4_NO_PACK_QSA") != "1" and keep_weights_for_packing(
+            self.qkv_proj, self.indexer.index_qk_proj, self.o_proj
+        )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(
             "topk_indices_buffer",
@@ -450,6 +457,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
+
+    def process_weights_after_loading(self) -> None:
+        if self._pack and self.packed_qkv is None:
+            self.packed_qkv = pack_projections(
+                self.qkv_proj, self.indexer.index_qk_proj
+            )
+            self.packed_o_proj = pack_projections(self.o_proj)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
