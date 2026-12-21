@@ -82,9 +82,7 @@ def decode_step(batch: BenchBatch, input_len: int, step: int) -> SchedulerOutput
     output = SchedulerOutput.make_empty()
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=req_ids,
-        resumed_req_ids=set(),
         new_token_ids=[],
-        all_token_ids={},
         new_block_ids=[None] * num_reqs,
         num_computed_tokens=[input_len + step] * num_reqs,
         num_output_tokens=[step + 1] * num_reqs,
