@@ -361,7 +361,8 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
         layer.register_parameter("weight_offset", weight_offset)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.use_cpu_w4a8 = _has_cpu_int4_w4a8()
+        # The CPU kernel tiles N in blocks of 32.
+        layer.use_cpu_w4a8 = _has_cpu_int4_w4a8() and layer.frac_q4_out_n % 32 == 0
         if layer.use_cpu_w4a8:
             self._process_weights_cpu(layer)
             return
@@ -392,13 +393,10 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
         # (q + offset) * s == (q - z) * s + (offset + z) * s with integer
         # z = round(-offset): the first term runs on the AMX W4A8 int4 GEMM,
         # whose epilogue adds the |residual| <= s / 2 term on group sums of x.
-        # N is zero-padded to the kernel's 32-column tile.
-        rows = (0, 0, 0, -layer.frac_q4_out_n % 32)
         packed = layer.weight_packed.data
         codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).flatten(1)
-        codes = F.pad(codes, rows)
-        scale = F.pad(layer.weight_scale.data.float(), rows)
-        offset = F.pad(layer.weight_offset.data.float(), rows)
+        scale = layer.weight_scale.data.float()
+        offset = layer.weight_offset.data.float()
         zero = torch.round(-offset).clamp_(0, 15)
         weight, zp, scale_packed = ops.convert_weight_packed_scale_zp(
             _pack_awq_int32(codes.t()),
@@ -406,8 +404,8 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
             scale.t().contiguous(),
             ops.CPUQuantAlgo.AWQ,
         )
-        n_pad, groups = scale.shape
-        resid = ((offset + zero) * scale).view(n_pad // 32, 32, groups)
+        n, groups = scale.shape
+        resid = ((offset + zero) * scale).view(n // 32, 32, groups)
         replace_parameter(layer, "weight_packed", weight)
         replace_parameter(layer, "weight_scale", scale_packed)
         replace_parameter(layer, "weight_zp", zp)
@@ -435,7 +433,6 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
                 None,
                 layer.weight_resid,
             )
-            out = out[:, : layer.frac_q4_out_n].contiguous()
         elif layer.use_xpu_w4a8:
             x_q, x_scale, x_zp, sx = torch.ops.vllm.fractional_q4_act_quant_sum(
                 x_2d, self.group_size
