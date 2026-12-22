@@ -70,6 +70,17 @@ def add_cli_args(parser: FlexibleArgumentParser):
         default=None,
         help="Path to save the results in JSON format.",
     )
+    parser.add_argument(
+        "--profile-dir",
+        type=str,
+        default=None,
+        help="After the measured run, profile one prefill step and "
+        "--profile-decode-steps decode steps with torch.profiler and write the "
+        "per-op CPU time per step to <dir>/rank<r>.ops.json. On CPU, set "
+        "TORCHINDUCTOR_CPP_ENABLE_KERNEL_PROFILE=1 to split compiled graphs "
+        "into their kernels.",
+    )
+    parser.add_argument("--profile-decode-steps", type=int, default=8)
 
     parser = EngineArgs.add_cli_args(parser)
     parser.set_defaults(enable_prefix_caching=False)
@@ -146,6 +157,41 @@ def run_once(
         med = float(np.median(decodes))
         result["median_decode_latency"] = med
         result["median_decode_throughput"] = batch_size / med
+    return result
+
+
+def op_table(prof: torch.profiler.profile, steps: int) -> list[dict[str, Any]]:
+    rows = [
+        {
+            "name": e.key,
+            "self_us": e.self_cpu_time_total / steps,
+            "calls": e.count / steps,
+        }
+        for e in prof.key_averages()
+    ]
+    return sorted(rows, key=lambda r: -r["self_us"])
+
+
+def profile_steps(
+    runner, batch: BenchBatch, input_len: int, num_decode: int
+) -> dict[str, Any]:
+    """Per-op CPU time of one prefill step and of the mean decode step."""
+    result: dict[str, Any] = {}
+    try:
+        with torch.profiler.profile() as prof:
+            result["prefill_step_s"] = timed_step(runner, batch.scheduler_output)
+        result["prefill"] = op_table(prof, 1)
+        with torch.profiler.profile() as prof:
+            result["decode_step_s"] = (
+                sum(
+                    timed_step(runner, decode_step(batch, input_len, step))
+                    for step in range(num_decode)
+                )
+                / num_decode
+            )
+        result["decode"] = op_table(prof, num_decode)
+    finally:
+        runner.execute_model(batch.finish())
     return result
 
 
@@ -240,6 +286,13 @@ def main(args: argparse.Namespace):
         if rank == 0:
             print("Benchmark ...")
         result = run_once(runner, new_batch(), args.input_len, args.output_len)
+        if args.profile_dir:
+            ops = profile_steps(
+                runner, new_batch(), args.input_len, args.profile_decode_steps
+            )
+            os.makedirs(args.profile_dir, exist_ok=True)
+            with open(os.path.join(args.profile_dir, f"rank{rank}.ops.json"), "w") as f:
+                json.dump(ops, f, indent=1)
 
     if rank != 0:
         return
