@@ -690,7 +690,7 @@ def test_mxfp4_cpu_fused_moe_gelu_tanh(M, N, K, E, topk):
 def test_mxfp4_cpu_fused_moe_small_expert_blocks():
     """Test MXFP4 BRGEMM at exact and multi-block expert boundaries."""
     set_random_seed(0)
-    block_sizes = (3, 4, 33)
+    block_sizes = (2, 3, 33)
     N, K, E = 128, 128, len(block_sizes)
     M = sum(block_sizes)
     dtype = torch.bfloat16
