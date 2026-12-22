@@ -51,7 +51,7 @@ inline bool can_use_brgemm<int8_t>(int M) {
 
 template <>
 inline bool can_use_brgemm<uint8_t>(int M) {
-  return brgemm_supported() && M > 4;
+  return brgemm_supported() && M > 3;
 }
 
 template <>
