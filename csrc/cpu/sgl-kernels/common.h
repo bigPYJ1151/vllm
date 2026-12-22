@@ -403,11 +403,12 @@ inline void parallel_2d_tiled(int m, int n, int nth_m, int nth_n, const func_t& 
 // when we need to do pre-unpack for weights, e.g. fp8
 #define MAX_CACHE_BLOCK_SIZE 4
 
+// L2 2MB and ratio of 50%
+constexpr int64_t L2_BUDGET = 2048 * 1024 >> 1;
+
 template <typename T>
 inline int get_cache_blocks(int chunk_size) {
-  // L2 2MB and ratio of 50%
-  const int L2_size = 2048 * 1024 >> 1;
-  return std::max(1, int(L2_size / (chunk_size * sizeof(T))));
+  return std::max(1, int(L2_BUDGET / (chunk_size * sizeof(T))));
 }
 
 template <>

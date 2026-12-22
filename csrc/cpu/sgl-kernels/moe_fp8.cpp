@@ -63,6 +63,8 @@ void fused_experts_fp_kernel_impl(
   const int64_t stride_n = packed_K;
 
   int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N);
+  // the unpacked [K, BLOCK_N] slice is reused across M blocks only if it fits L2
+  bool reuse_B = BLOCK_N * K * sizeof(scalar_t) <= L2_BUDGET;
 
   // here we only parallel on half of 2N to fuse silu_and_mul with gemm
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
@@ -84,6 +86,7 @@ void fused_experts_fp_kernel_impl(
       // do unpacking for the first row or a new expert
       int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
       bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
+      bool stream_B = (do_unpack && !(mb + 1 < mb1 && expert_ids[mb + 1] == expert_id)) || !reuse_B;
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
       if (m_size == 0) {
@@ -118,7 +121,8 @@ void fused_experts_fp_kernel_impl(
           /*   ldc          */ N1,
           /*   brg          */ brg,
           /*   block_size_K */ block_size_K,
-          /*   do_unpack    */ do_unpack);
+          /*   do_unpack    */ do_unpack,
+          /*   stream_B     */ stream_B);
     });
 
     if (use_brgemm) {
@@ -170,6 +174,7 @@ void fused_experts_fp_kernel_impl(
   const int64_t packed_IC = get_row_size<packed_t>(IC);
   const int64_t stride_e2 = OC * packed_IC;
   const int64_t stride_oc = packed_IC;
+  reuse_B = BLOCK_N * IC * sizeof(scalar_t) <= L2_BUDGET;
 
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
@@ -201,6 +206,7 @@ void fused_experts_fp_kernel_impl(
       // do unpacking for the first row or a new expert
       int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
       bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
+      bool stream_B = (do_unpack && !(mb + 1 < mb1 && expert_ids[mb + 1] == expert_id)) || !reuse_B;
 
       tinygemm_kernel<scalar_t>(
           /*   A            */ A,
@@ -218,7 +224,8 @@ void fused_experts_fp_kernel_impl(
           /*   ldc          */ BLOCK_N,
           /*   brg          */ brg,
           /*   block_size_K */ block_size_K,
-          /*   do_unpack    */ do_unpack);
+          /*   do_unpack    */ do_unpack,
+          /*   stream_B     */ stream_B);
 
       // 2.b copy from C to ic2 in original order
       //   topk_weights are applied in float32 in stage 3

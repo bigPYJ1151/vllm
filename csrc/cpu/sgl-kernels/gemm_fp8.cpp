@@ -562,7 +562,8 @@ struct brgemm {
       int lda,
       int ldb,
       int ldc,
-      bool do_unpack = true) {
+      bool do_unpack = true,
+      bool stream_B = false) {
     TORCH_CHECK(false, "struct brgemm: primary template not implemented!");
   }
 };
@@ -585,7 +586,8 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
       int lda,
       int ldb,
       int ldc,
-      bool do_unpack = true) {
+      bool do_unpack = true,
+      bool stream_B = false) {
     constexpr int BLOCK_N = block_size_n();
 
     // [K, BLOCK_N] -> [K / 2, BLOCK_N * 2]
@@ -665,20 +667,27 @@ struct brgemm<at::BFloat16, uint8_t, uint8_t, has_bias> {
       int lda,
       int ldb,
       int ldc,
-      bool do_unpack = true) {
+      bool do_unpack = true,
+      bool stream_B = false) {
     constexpr int BLOCK_N = block_size_n();
 
     // [K, BLOCK_N] -> [K / 2, BLOCK_N * 2]
     const int ldb_tmp = BLOCK_N;
 
-    if (do_unpack) {
-      // group size 32 for mxfp4
-      for (int k = 0; k < K; k += 32) {
-        unpack_B(Btmp + k * ldb_tmp, B + k * (ldb >> 1), N, 32, ldb, ldb_tmp, scale + (k >> 5) * BLOCK_N);
+    // stream_B: no later call reuses Btmp, so unpack and multiply BLOCK_K rows at a time;
+    // the unpacked tile then stays in L1 instead of round-tripping the full K slice through L2.
+    const int kc = stream_B ? BLOCK_K : K;
+    for (int k0 = 0; k0 < K; k0 += kc) {
+      const int kn = std::min(kc, K - k0);
+      if (do_unpack || stream_B) {
+        // group size 32 for mxfp4
+        for (int k = 0; k < kn; k += 32) {
+          unpack_B(
+              Btmp + k * ldb_tmp, B + (k0 + k) * (ldb >> 1), N, 32, ldb, ldb_tmp, scale + ((k0 + k) >> 5) * BLOCK_N);
+        }
       }
+      at::native::cpublas::brgemm(M, N, kn, lda, ldb_tmp, BLOCK_N, /* add_C */ k0 > 0, A + k0, Btmp, Ctmp);
     }
-
-    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
 
     // copy from Ctmp to C
     for (int m = 0; m < M; ++m) {
@@ -708,10 +717,11 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool do_unpack = true) {
+    bool do_unpack = true,
+    bool stream_B = false) {
   if (brg) {
     brgemm<scalar_t, packed_t, param_t, has_bias>::apply(
-        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
+        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack, stream_B);
     return;
   }
 
@@ -877,6 +887,8 @@ void fp_scaled_mm_kernel_impl(
 
   // use K/2 for mxfp4 and K for fp8
   const int64_t packed_K = get_row_size<packed_t>(K);
+  // the unpacked [K, BLOCK_N] slice is reused across M blocks only if it fits L2
+  const bool reuse_B = BLOCK_N * K * sizeof(scalar_t) <= L2_BUDGET;
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
@@ -893,8 +905,9 @@ void fp_scaled_mm_kernel_impl(
         int64_t nb_start = nb * BLOCK_N;
         int64_t nb_size = std::min(N - nb_start, BLOCK_N);
 
-        // only do unpacking for the first row
+        // only do unpacking for the first row; stream B if no later row can reuse it from L2
         bool do_unpack = (mb == mb0);
+        bool stream_B = (do_unpack && mb + 1 == mb1) || !reuse_B;
 
         tinygemm_kernel<scalar_t, packed_t, param_t, has_bias>(
             /*   A            */ mat1 + mb_start * mat1_strideM,
@@ -912,7 +925,8 @@ void fp_scaled_mm_kernel_impl(
             /*   ldc          */ out_strideM,
             /*   brg          */ use_brgemm,
             /*   block_size_K */ block_size_K,
-            /*   do_unpack    */ do_unpack);
+            /*   do_unpack    */ do_unpack,
+            /*   stream_B     */ stream_B);
       });
 
       if (use_brgemm) {
@@ -942,14 +956,15 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool do_unpack) {
+    bool do_unpack,
+    bool stream_B) {
   if (Bbias != nullptr) {
     tinygemm_kernel<scalar_t, at::Float8_e4m3fn, float, true>(
-        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
+        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack, stream_B);
     return;
   }
   tinygemm_kernel<scalar_t, at::Float8_e4m3fn, float, false>(
-      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
+      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack, stream_B);
 }
 
 template <typename scalar_t>
@@ -986,14 +1001,15 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool do_unpack) {
+    bool do_unpack,
+    bool stream_B) {
   if (Bbias != nullptr) {
     tinygemm_kernel<scalar_t, uint8_t, uint8_t, true>(
-        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
+        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack, stream_B);
     return;
   }
   tinygemm_kernel<scalar_t, uint8_t, uint8_t, false>(
-      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
+      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack, stream_B);
 }
 
 // tinygemm interface
@@ -1066,7 +1082,8 @@ void tinygemm_kernel(
       int64_t ldc,                                            \
       bool brg,                                               \
       int64_t block_size_K,                                   \
-      bool do_unpack)
+      bool do_unpack,                                         \
+      bool stream_B)
 
 INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::Float8_e4m3fn, float);
 INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Float8_e4m3fn, float);

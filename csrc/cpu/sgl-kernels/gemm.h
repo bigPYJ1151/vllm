@@ -338,7 +338,8 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool do_unpack = true);
+    bool do_unpack = true,
+    bool stream_B = false);
 
 // per tensor quantization
 template <typename scalar_t>
@@ -375,7 +376,8 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool do_unpack = true);
+    bool do_unpack = true,
+    bool stream_B = false);
 
 template <typename scalar_t>
 void tinygemm_kernel(
