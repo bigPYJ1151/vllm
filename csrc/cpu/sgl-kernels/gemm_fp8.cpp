@@ -887,8 +887,6 @@ void fp_scaled_mm_kernel_impl(
 
   // use K/2 for mxfp4 and K for fp8
   const int64_t packed_K = get_row_size<packed_t>(K);
-  // the unpacked [K, BLOCK_N] slice is reused across M blocks only if it fits L2
-  const bool reuse_B = BLOCK_N * K * sizeof(scalar_t) <= L2_BUDGET;
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
@@ -905,9 +903,9 @@ void fp_scaled_mm_kernel_impl(
         int64_t nb_start = nb * BLOCK_N;
         int64_t nb_size = std::min(N - nb_start, BLOCK_N);
 
-        // only do unpacking for the first row; stream B if no later row can reuse it from L2
+        // only do unpacking for the first row; stream B if no later row reuses it
         bool do_unpack = (mb == mb0);
-        bool stream_B = (do_unpack && mb + 1 == mb1) || !reuse_B;
+        bool stream_B = do_unpack && mb + 1 == mb1;
 
         tinygemm_kernel<scalar_t, packed_t, param_t, has_bias>(
             /*   A            */ mat1 + mb_start * mat1_strideM,
